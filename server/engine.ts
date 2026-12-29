@@ -2,11 +2,11 @@ import type { Live } from './live.ts'
 import { ProviderError, type Call, type ModelResult, type Provider, type ProviderFailure, type Usage } from './provider.ts'
 import type { Store } from './store.ts'
 
-const DEFAULT_TIMEOUTS: Record<Call['kind'], number> = { reply: 180_000, decide: 20_000, reflect: 60_000 }
+const DEFAULT_TIMEOUTS: Record<Call['kind'], number> = { reply: 180_000, decide: 12_000, reflect: 60_000 }
 /** setTimeout 的上限约 24 天，这里取短一些，到时再算。 */
 const MAX_WAIT_MS = 60 * 60_000
 
-type Failure = { error: 'timeout' | 'empty_reply' | ProviderFailure; usage: Usage | null }
+type Failure = { error: 'timeout' | 'empty_reply' | ProviderFailure; usage: Usage | null; detail?: string }
 
 /** 把数据库里登记的步骤和总结交给供应商执行。状态判断全部由 Store 的事务完成。 */
 export class Engine {
@@ -78,6 +78,15 @@ export class Engine {
   ): Promise<ModelResult | Failure> {
     const controller = new AbortController()
     this.#inFlight.set(id, { controller, wanted })
+    const result = await this.#attempt(id, model, call, controller, onText)
+    // 只记类型和状态码，不带正文。用户自己停下或改了内容的不算失败。
+    if ('error' in result && wanted()) console.error(`${call.kind} ${id} 失败：${[result.error, result.detail].filter(Boolean).join(' ')}`)
+    return result
+  }
+
+  async #attempt(
+    id: string, model: string, call: Call, controller: AbortController, onText?: (delta: string) => void,
+  ): Promise<ModelResult | Failure> {
     let timer: NodeJS.Timeout | undefined
     try {
       const timeout = new Promise<Failure>((resolve) => {
@@ -88,7 +97,7 @@ export class Engine {
       const result = await Promise.race([this.#provider.complete(model, call, controller.signal, onText), timeout])
       return !('error' in result) && result.text.trim() === '' ? { error: 'empty_reply', usage: result.usage } : result
     } catch (error) {
-      return error instanceof ProviderError ? { error: error.failure, usage: error.usage } : { error: 'provider_error', usage: null }
+      return error instanceof ProviderError ? { error: error.failure, usage: error.usage, detail: error.detail } : { error: 'provider_error', usage: null }
     } finally {
       clearTimeout(timer)
       controller.abort()

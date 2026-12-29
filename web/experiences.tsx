@@ -73,13 +73,26 @@ export function ExperienceCard({ item, state, act, compact }: { item: Experience
   const source = state.threads.find((thread) => thread.id === item.sourceThreadId)
   const replacement = state.experiences.find((other) => other.id === item.replacedBy)
   const replaced = state.experiences.find((other) => other.replacedBy === item.id)
+  /** 早先整段保存的和后来总结出的讲同一处时，由用户决定要不要换。 */
+  const refined = item.raw === 1 && inUse(item) ? state.experiences.find((other) => other.id === item.refinedBy) : undefined
+  const rough = state.experiences.find((other) => other.refinedBy === item.id && other.raw === 1 && inUse(other))
+  const retire = async (old: Experience) => {
+    if (await act(() => api('PATCH', `/experiences/${old.id}`, { expectedVersion: old.version, enabled: false }))) toast.success('已停用旧的，在经验库里可以恢复')
+  }
   const patch = (body: object) => act(() => api('PATCH', `/experiences/${item.id}`, { expectedVersion: item.version, ...body }))
   return (
     <li className={cn('px-4 py-3.5', !inUse(item) && 'text-muted-foreground')}>
-      <p className="whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{item.text}</p>
+      <p className={cn('whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]', item.raw === 1 && 'line-clamp-3')}>{item.text}</p>
+      {item.raw === 1 && inUse(item) && !refined && <p className="mt-1 text-xs leading-5 text-muted-foreground">这是早先整段存下的回答，没有提炼过。可以编辑成一句做法。</p>}
+      {(refined ?? rough) && (
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 rounded-lg bg-muted/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{refined ? `同一处已经总结出：「${refined.text}」` : '你早先在同一处整段保存过一条回答。'}</span>
+          <button className="text-primary underline-offset-4 hover:underline" onClick={() => retire(refined ? item : rough!)}>{refined ? '用新的，停用这条' : '停用旧的'}</button>
+        </p>
+      )}
       {item.condition && <p className="mt-0.5 text-xs leading-5 text-muted-foreground">适用：{item.condition}</p>}
       {replaced && <p className="mt-1 text-xs leading-5 text-muted-foreground">更新了原来的：<s>{replaced.text}</s></p>}
-      {item.sourceText && !compact && source && (
+      {item.sourceText && item.raw === 0 && !compact && source && (
         <a href={`#thread/${source.id}/${item.sourceMessageId}`} className="mt-2 flex items-start gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs leading-5 text-muted-foreground hover:bg-muted">
           <Quote className="mt-1 size-3 shrink-0" />
           <span className="min-w-0"><span className="line-clamp-2">{item.sourceText}</span><span className="mt-0.5 flex items-center gap-0.5 text-foreground/80"><span className="truncate">你在「{source.title}」里说的</span><ArrowUpRight className="size-3 shrink-0" /></span></span>
@@ -87,7 +100,7 @@ export function ExperienceCard({ item, state, act, compact }: { item: Experience
       )}
       <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1">
         <Badge tone={item.ownerId === null ? 'growth' : 'muted'}>{nameOf(state, item.ownerId)}</Badge>
-        {!compact && <Badge>{item.origin === 'auto' ? '讨论中学到' : '你写的'}</Badge>}
+        {!compact && <Badge>{item.origin === 'auto' ? '讨论中学到' : item.raw === 1 ? '整段保存' : '你写的'}</Badge>}
         {replacement ? <Badge>已被新经验取代</Badge> : item.enabled === 0 && <Badge>已停用</Badge>}
         {item.sourceDeleted === 1 && <Badge>来源已删除</Badge>}
         {!compact && <span className="px-1 text-xs text-muted-foreground">{when(item.createdAt)}{item.uses > 0 && `，用在 ${item.uses} 次回答里`}</span>}

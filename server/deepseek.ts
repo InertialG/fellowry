@@ -45,7 +45,7 @@ export function deepseekProvider(apiKey: string, baseUrl = DEEPSEEK_URL): Provid
       }
       if (response.status !== 200) {
         await response.body?.cancel().catch(() => {})
-        throw new ProviderError(failureOf(response.status))
+        throw new ProviderError(failureOf(response.status), null, `HTTP ${response.status}`)
       }
       return read(response, onText)
     },
@@ -82,7 +82,7 @@ async function read(response: Response, onText?: (delta: string) => void) {
     reason = choice?.finish_reason ?? reason
   }
   if (reason === 'content_filter') throw new ProviderError('content_filtered', usage)
-  if (reason === 'insufficient_system_resource' || reason === 'aborted') throw new ProviderError('provider_busy', usage)
+  if (reason === 'insufficient_system_resource' || reason === 'aborted') throw new ProviderError('provider_busy', usage, reason)
   if (reason === null && text !== '') throw new ProviderError('provider_unreachable', usage)
   if (reason !== 'stop' && reason !== 'length') throw new ProviderError('provider_error', usage)
   return { text: reason === 'length' && text.trim() !== '' ? text + CUT_OFF : text, usage }

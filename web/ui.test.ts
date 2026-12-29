@@ -108,6 +108,32 @@ test('讨论安静下来后自动总结，不用点任何按钮', async (t) => {
   await page.getByRole('region', { name: '学到的经验' }).getByText('下次请短一点').waitFor()
 })
 
+test('自动总结没有新经验时也说明结果，可以自己写一条', async (t) => {
+  const server = await start(t, tempDb(t), { FELLOWRY_QUIET_SECONDS: '0.3' })
+  url = server.url
+  await begin('[延迟 0] 今天天气如何', ['青川'])
+  await page.getByText('回顾过这段讨论，没有总结出新经验。').waitFor()
+  await button('自己写一条').click()
+  await dialog().getByLabel('做法').waitFor()
+})
+
+test('早先整段保存的回答，在同一处总结出新经验后由用户决定要不要换', async () => {
+  await begin('[延迟 0] 以后先给结论', ['青川'])
+  await settled()
+  const id = await messages().nth(1).getAttribute('id')
+  const text = await page.evaluate(async () => {
+    const thread = location.hash.split('/')[1]
+    return (await (await fetch(`/api/threads/${thread}`)).json()).messages[1].text as string
+  })
+  await post('/experiences', { text, scope: 'all', sourceMessageId: id })
+  await button('现在总结').click()
+  await page.getByRole('region', { name: '学到的经验' }).getByText('你早先在同一处整段保存过一条回答。').waitFor()
+  await page.goto(`${url}/#experiences`)
+  await page.getByText('整段保存', { exact: true }).waitFor()
+  await button('用新的，停用这条').click()
+  await page.getByText('已停用', { exact: true }).waitFor()
+})
+
 test('这次不带某条经验只影响一次', async () => {
   await post('/experiences', { text: '共享的做法', scope: 'all' })
   await begin('[延迟 0] 一', ['青川'])

@@ -4,7 +4,7 @@ import type { ChatMessage, Speaker } from './request.ts'
 export type ReflectRequest = {
   members: readonly (Speaker & { id: string })[]
   messages: readonly { id: string; author: string | null; text: string; /** 上次总结之后的新内容。 */ fresh: boolean }[]
-  known: readonly { id: string; owner: string; text: string; condition: string; /** 可以被更准确的新经验取代。 */ replaceable: boolean }[]
+  known: readonly { id: string; owner: string; text: string; condition: string; /** 可以被更准确的新经验取代。 */ replaceable: boolean; /** 早先原样存下的整段回答，还没有提炼过。 */ raw?: boolean }[]
 }
 
 export type Learned = { owner: string; text: string; condition: string; source: string; replaces: string | null }
@@ -13,6 +13,8 @@ export type Learned = { owner: string; text: string; condition: string; source: 
 export const MAX_LEARNED = 3
 const MAX_TEXT = 300
 const MAX_CONDITION = 100
+/** 整段存下的旧经验只给开头，够认出讲的是什么。 */
+const MAX_RAW = 1000
 
 export function toReflection(request: ReflectRequest): ChatMessage[] {
   return [
@@ -22,16 +24,21 @@ export function toReflection(request: ReflectRequest): ChatMessage[] {
         '只从用户的话里学：\n' +
         '- 用户纠正了成员：把被纠正的回答和纠正的话放在一起看，写出下次该怎么做，而不是成员的道歉或新观点。\n' +
         '- 用户说明了偏好、标准或工作习惯。\n' +
+        '- 用户交代了事情该怎么做：步骤、分层、取舍标准、什么该写什么不该写。即使是针对眼前这份材料说的，只要换一份同类材料也用得上，就去掉项目细节，写成通用做法。\n' +
         '- 用户确认某个做法有效：写出这个做法。\n\n' +
         '写法：\n' +
         '- 写成一条能单独看懂的做法，没看过这场讨论的人也明白。不要出现「上一轮」「刚才」「你说的」「这个项目」。\n' +
         '- 只写做法，不写这场讨论的事实、结论或项目细节。\n' +
         '- 每条只讲一件事，60 字左右。when 写清什么时候适用，不要扩大到用户没说的范围。\n' +
         '- 不记密码、联系方式、健康、财务等私人信息。\n' +
-        '- 没有值得长期记住的就返回空列表，这很常见。单纯提问、只对这一次有效的要求、已有经验里有的，都不要记。\n\n' +
-        '归属 who：对所有成员都适用的用户偏好写 "all"；只与某位成员的分工有关的，写该成员代号。\n' +
+        '- 没有值得长期记住的就返回空列表，这很常见。单纯提问、换一份材料就没有意义的要求、已有经验里有的，都不要记。\n\n' +
+        '归属 who：\n' +
+        '- 用户在纠正或要求某位成员时，写这位成员的代号。看用户点了谁的名，没点名就看这句话回应的是谁刚才的回答。\n' +
+        '- 只有用户明说大家都要这样，或内容显然与分工无关（例如回答的语言、长短），才写 "all"。拿不准时写成员代号。\n' +
+        '- 一位成员该少做的事，可能正是另一位的本职，不要推广到全体。\n' +
         'source 写用户那句话的消息代号，必须是 新=true 的用户消息。\n' +
-        '新经验修正了某条 可取代=true 的旧经验时，把旧经验代号写进 replaces，否则写 null。\n\n' +
+        '新经验修正了某条 可取代=true 的旧经验时，把旧经验代号写进 replaces，否则写 null。\n' +
+        '已有经验里 整段=true 的，是早先原样存下的成员回答，不算提炼过的做法，不能因为它在就认为已经记过。这场讨论里有用户的话说到同一件事时，照常提炼。\n\n' +
         `只输出 JSON，最多 ${MAX_LEARNED} 条：\n` +
         '{"learned":[{"who":"all","text":"做法","when":"适用情况","source":"s3","replaces":null}]}',
     },
@@ -39,7 +46,7 @@ export function toReflection(request: ReflectRequest): ChatMessage[] {
       role: 'user',
       content: JSON.stringify({
         成员: request.members.map(({ id, name, intro }) => ({ 代号: id, 名字: name, 定位: intro })),
-        已有经验: request.known.map((item) => ({ 代号: item.id, 归属: item.owner, 做法: item.text, 适用: item.condition, 可取代: item.replaceable })),
+        已有经验: request.known.map((item) => ({ 代号: item.id, 归属: item.owner, 做法: item.raw ? item.text.slice(0, MAX_RAW) : item.text, 适用: item.condition, 可取代: item.replaceable, ...(item.raw ? { 整段: true } : {}) })),
         讨论: request.messages.map((item) => ({ 代号: item.id, 谁: item.author ?? '用户', 新: item.fresh, 说: item.text })),
       }),
     },

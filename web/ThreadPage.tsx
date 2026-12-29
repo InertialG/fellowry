@@ -5,7 +5,7 @@ import { api, ApiError, type Act, type Provided, type State, type ThreadDetail }
 import { Composer } from './Composer.tsx'
 import { PageHeader } from './components/PageHeader.tsx'
 import { Avatar, Badge, Button, cn, Field, inputStyle, Menu, MenuItem, Modal, Popover } from './components/ui.tsx'
-import { DeleteThread, ExperienceCard } from './experiences.tsx'
+import { DeleteThread, ExperienceCard, ExperienceEditor } from './experiences.tsx'
 import { useServer, useText } from './live.ts'
 import { Invite, ThreadInfo } from './members.tsx'
 import { Reply } from './Reply.tsx'
@@ -93,7 +93,7 @@ export function ThreadPage({ id, messageId, state, act, menu }: {
             {reflecting && <p role="status" className="mt-6 flex items-center gap-2 text-sm text-growth-foreground"><Sprout className="size-4 animate-pulse" />正在回顾这段讨论，看有什么值得记住</p>}
             {canReflect && !reflecting && (
               <p className="mt-6 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                {detail.reflectAt !== null && '讨论停下来后，会自动总结经验。'}
+                {detail.reflectAt !== null && detail.reflections.at(-1)?.status !== 'failed' && '讨论停下来后，会自动总结经验。'}
                 <button className="text-primary underline-offset-4 hover:underline" onClick={reflect}>现在总结</button>
               </p>
             )}
@@ -213,6 +213,7 @@ function CopyButton({ text }: { text: string }) {
 
 /** 某次总结的结果，显示在它回顾到的最后一条消息后面。 */
 function Growth({ detail, state, act, seq }: { detail: ThreadDetail; state: State; act: Act; seq: number }) {
+  const [adding, setAdding] = useState(false)
   return detail.reflections.filter((item) => item.uptoSeq === seq).map((reflection) => {
     const items = state.experiences.filter((item) => item.reflectionId === reflection.id)
     if (items.length > 0) {
@@ -223,11 +224,17 @@ function Growth({ detail, state, act, seq }: { detail: ThreadDetail; state: Stat
         </section>
       )
     }
-    const text = reflection.status === 'failed' ? '上次总结没有成功，下次停下来时会再试。'
-      : reflection.status === 'done' && reflection.learned === 0 && reflection.manual === 1 ? '回顾过了，这段没有需要长期记住的。' : ''
-    // 失败的提示只保留最近一次。
-    if (!text || (reflection.status === 'failed' && reflection !== detail.reflections.at(-1))) return null
-    return <p key={reflection.id} role="status" className="mt-6 text-xs text-muted-foreground">{text}</p>
+    const text = reflection.status === 'failed' ? (detail.reflectAt !== null ? '总结经验没有成功，稍后会自动再试。' : '总结经验没有成功。')
+      : reflection.status === 'done' && reflection.learned === 0 ? '回顾过这段讨论，没有总结出新经验。' : ''
+    // 没有新经验和失败的提示只保留最近一次，免得每轮都留一行。
+    if (!text || reflection !== detail.reflections.at(-1)) return null
+    return (
+      <p key={reflection.id} role="status" className="mt-6 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+        {text}
+        {reflection.status === 'done' && <button className="text-primary underline-offset-4 hover:underline" onClick={() => setAdding(true)}>自己写一条</button>}
+        {adding && <ExperienceEditor state={state} act={act} onClose={() => setAdding(false)} />}
+      </p>
+    )
   })
 }
 
