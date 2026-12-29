@@ -1,4 +1,4 @@
-import type { ModelResult, Provider } from './provider.ts'
+import { ProviderError, type ModelResult, type Provider } from './provider.ts'
 import type { Store } from './store.ts'
 
 /** 把数据库里登记的步骤交给供应商执行。状态判断全部由 Store 的事务完成。 */
@@ -42,12 +42,13 @@ export class Engine {
       try {
         // 取消只是尽力而为：供应商即使忽略信号、照常返回，也会在 publish 中被拒绝。
         result = await Promise.race([this.#provider.complete(claimed.model, claimed.request, controller.signal), timeout])
-      } catch {
-        this.#store.fail(runId, 'provider_error')
+      } catch (error) {
+        if (error instanceof ProviderError) this.#store.fail(runId, error.failure, error.usage)
+        else this.#store.fail(runId, 'provider_error')
         return
       }
       if (result === 'timeout') this.#store.fail(runId, 'timeout')
-      else if (result.text.trim() === '') this.#store.fail(runId, 'empty_reply')
+      else if (result.text.trim() === '') this.#store.fail(runId, 'empty_reply', result.usage)
       else this.#store.publish(runId, result)
     } finally {
       clearTimeout(timer)

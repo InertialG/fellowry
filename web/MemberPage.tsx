@@ -34,6 +34,7 @@ export function MemberPage({ agent, state, act }: {
         </label>
         <label>模型
           <select value={draft.modelId} onChange={(event) => set({ modelId: event.target.value })}>
+            {!state.models.some((model) => model.id === draft.modelId) && <option value={draft.modelId}>原来的模型目前不可用</option>}
             {state.models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
           </select>
         </label>

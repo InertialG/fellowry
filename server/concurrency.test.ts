@@ -5,7 +5,7 @@ import { setImmediate as settle } from 'node:timers/promises'
 import type { DatabaseSync } from 'node:sqlite'
 import { Engine } from './engine.ts'
 import type { ModelRequest } from '../core/request.ts'
-import type { ModelResult, Provider } from './provider.ts'
+import { ProviderError, type ModelResult, type Provider } from './provider.ts'
 import { openDatabase } from './schema.ts'
 import { AppError, Store, type Agent, type ExperienceRef, type Thread } from './store.ts'
 
@@ -455,7 +455,7 @@ test('删除成员：个人经验一并删除，共享经验和历史署名保�
   store.invite(a.id, namesake.id)
   send(a, '新问题', { agent: namesake })
   assert.deepEqual(sent(), ['共享'])
-  assert.deepEqual(provider.calls.at(-1)!.request.history.map((item) => item.author), ['用户', '甲'])
+  assert.deepEqual(provider.calls.at(-1)!.request.history.map((item) => [item.author, item.own]), [[null, false], ['甲', false]])
 })
 
 test('移出讨论保留个人经验；归档使在途回答作废，恢复后可继续', async () => {
@@ -490,4 +490,23 @@ test('试用记录区分邀请新旧成员和经验归属，不含任何正文�
   assert.deepEqual(pick(events[1]!.data), [false, 1, 1, 1])
   assert.deepEqual([events[2]!.data.shared, events[2]!.data.personal], [1, 1])
   assert.doesNotMatch(JSON.stringify(store.trialEvents()), /私密|共享正文/)
+})
+
+test('失败或作废的回答若带有用量，照样记录，但不留下正文', async () => {
+  const usage = { input: 7, output: 3 }
+  const results: (() => ModelResult)[] = [
+    () => { throw new ProviderError('content_filtered', usage) },
+    () => ({ text: '作废的回答', usage }),
+  ]
+  const gate = Promise.withResolvers<void>()
+  engine = new Engine(store, { complete: async () => { const result = results.shift()!; await gate.promise; return result() } })
+  const failed = send(a, '问题A')
+  const dropped = send(b, '问题B')
+  store.stopTurn(dropped.id)
+  gate.resolve()
+  await settle()
+  assert.deepEqual([store.turn(failed.id).reason, status(dropped)], ['content_filtered', 'stopped'])
+  const rows = db.prepare('SELECT input_tokens AS input, output_tokens AS output FROM runs').all().map((row) => ({ ...row }))
+  assert.deepEqual(rows, [usage, usage])
+  assert.equal(stored('作废的回答'), false)
 })

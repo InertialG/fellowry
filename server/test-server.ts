@@ -6,10 +6,10 @@ import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-/** 启动真实的服务进程，返回访问方法和强制结束方法。 */
+/** 启动真实的服务进程，返回访问方法和强制结束方法。默认不带密钥，避免测试误用开发者环境里的真实密钥。 */
 export async function start(t: TestContext, db: string, env: Record<string, string> = {}) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./main.ts', import.meta.url))], {
-    env: { ...process.env, FELLOWRY_DB: db, PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, FELLOWRY_DB: db, PORT: '0', DEEPSEEK_API_KEY: '', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   const exited = once(child, 'exit')
   const kill = async () => { child.kill('SIGKILL'); await exited }

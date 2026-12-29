@@ -3,7 +3,6 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, normalize, sep } from 'node:path'
 import { KeysUnavailable, type Access } from './access.ts'
 import type { Engine } from './engine.ts'
-import { MODELS } from './provider.ts'
 import { AppError, type Store } from './store.ts'
 
 const MAX_BODY = 256 * 1024
@@ -26,7 +25,7 @@ type Handler = (params: string[], body: Fields) => unknown
 export function createApp(store: Store, engine: Engine, staticDir: string, { publicHostname, access }: Gate): Server {
   const routes: [method: string, pattern: RegExp, handler: Handler][] = [
     ['GET', /^\/api\/state$/, () => ({
-      models: MODELS, agents: store.listAgents(), threads: store.listThreads(), experiences: store.listExperiences(),
+      models: store.models, agents: store.listAgents(), threads: store.listThreads(), experiences: store.listExperiences(),
     })],
     ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
     ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) =>
@@ -49,6 +48,10 @@ export function createApp(store: Store, engine: Engine, staticDir: string, { pub
       })],
     ['DELETE', /^\/api\/experiences\/([^/]+)$/, ([id], body) => {
       store.deleteExperience(id!, body.integer('expectedVersion'))
+      return {}
+    }],
+    ['POST', /^\/api\/consents$/, (_, body) => {
+      store.consent(body.text('provider', 100), body.text('disclosure', 100))
       return {}
     }],
     ['GET', /^\/api\/trial$/, () => store.trialEvents()],

@@ -5,7 +5,8 @@ import { Access } from './access.ts'
 import { readConfig } from './config.ts'
 import { Engine } from './engine.ts'
 import { createApp } from './http.ts'
-import { simulatedProvider } from './provider.ts'
+import { DEEPSEEK_MODELS, deepseekProvider } from './deepseek.ts'
+import { SIMULATED_MODELS, routeByModel, simulatedProvider, type ModelProfile } from './provider.ts'
 import { lockDatabase, openDatabase } from './schema.ts'
 import { Store } from './store.ts'
 
@@ -17,12 +18,12 @@ function fail(error: unknown): never {
   process.exit(1)
 }
 
-function open(path: string): { db: DatabaseSync; store: Store } {
+function open(path: string, models: readonly ModelProfile[]): { db: DatabaseSync; store: Store } {
   // 拿到独占锁后才能处理遗留请求，否则会中断另一个进程正在进行的回答。
   const lock = lockDatabase(path)
   process.on('exit', () => lock.close())
   const db = openDatabase(path)
-  const store = new Store(db)
+  const store = new Store(db, models)
   const interrupted = store.interruptActiveTurns()
   if (interrupted > 0) console.log(`上次退出时有 ${interrupted} 轮未完成，已标为中断`)
   return { db, store }
@@ -50,8 +51,15 @@ function stopOnSignal(app: Server, db: DatabaseSync, store: Store): void {
 
 try {
   const config = readConfig(process.env)
-  const { db, store } = open(config.database)
-  const app = createApp(store, new Engine(store, simulatedProvider()), fileURLToPath(new URL('../dist', import.meta.url)), {
+  const { deepseek } = config
+  if (!deepseek) console.log('未设置 DEEPSEEK_API_KEY，只能使用模拟模型')
+  // 排在最前的是新成员的默认模型。
+  const routes = [
+    ...(deepseek ? [{ models: DEEPSEEK_MODELS, provider: deepseekProvider(deepseek.apiKey, deepseek.baseUrl) }] : []),
+    { models: SIMULATED_MODELS, provider: simulatedProvider() },
+  ]
+  const { db, store } = open(config.database, routes.flatMap((route) => route.models))
+  const app = createApp(store, new Engine(store, routeByModel(routes)), fileURLToPath(new URL('../dist', import.meta.url)), {
     publicHostname: config.publicHostname,
     access: config.access && new Access(config.access),
   })
