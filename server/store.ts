@@ -232,11 +232,13 @@ export class Store {
     this.#purge()
   }
 
-  /** 回到 TA 当时没开口的地方，另开一个讨论让 TA 说。原来的讨论不受影响。 */
+  /** 回到 TA 当时没开口的地方，另开一个讨论让 TA 说。原来的讨论不受影响。同一编号重复提交返回原来那一轮。 */
   branchAtFork(forkId: string, operationId: string): Round {
     return this.#tx(() => {
       const fork = this.fork(forkId)
       if (!fork?.roomId || fork.kind !== 'judge') throw new AppError(404, 'fork_not_found', '找不到这个想法')
+      const known = this.#get<{ id: string }>('SELECT rounds.id FROM rounds JOIN rooms ON rooms.id = rounds.room_id WHERE rooms.parent_id = ? AND rounds.operation_id = ?', fork.roomId, operationId)
+      if (known) return this.round(known.id)
       const agent = this.agent(fork.agentId)
       const room = this.branchRoom(fork.roomId, fork.uptoSeq, `${[...this.room(fork.roomId).title].slice(0, 80).join('')} · 如果${agent.name}说了`)
       return this.#open(room.id, operationId, fork.agentId, fork.point || fork.thought || '没有特别的想法', () => fork.uptoSeq)

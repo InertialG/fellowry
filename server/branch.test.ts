@@ -162,6 +162,9 @@ test('没说出口的想法可以捡回来：在这里说，或回到当时另�
   assert.deepEqual(said(branch), ['用户：第一句', '乙：乙的回答'])
   assert.deepEqual([branch.parentId, said(room).length], [room.id, 5])
   assert.match(store.trunk(idOf('乙')).at(-1)!.input, /从「讨论」分出来/)
+  // 没收到回应而重新提交，不会再开一个。
+  assert.equal(engine.start(store.branchAtFork(fork.id, 'branch')).id, round.id)
+  assert.equal(store.rooms().length, 2)
 })
 
 test('请一位成员多想几种：从同一处分三支，挑中的并回，其余丢掉；讨论往前走后不能再挑', async () => {
