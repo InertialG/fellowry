@@ -58,6 +58,8 @@ DEEPSEEK_API_KEY=... SUBQ_API_KEY=... node server/replay.ts 3
 
 用 `server/scenes.ts` 里编的 8 个情境，统计该说时有没有说、该安静时有没有多说、费用和缓存命中，并与“只有会控”“检索要点”“一个 AI 带全部原文”对照。不读写数据库。各跑 3 次约调用 DeepSeek 192 次、SubQ 24 次。
 
+`server/replay-long.ts` 用另外 10 个情境，在很长的历史上比较成员自己判断、一个 AI 带全部原文、检索原文。怎样的结果算不值得做，事先写在文件开头。
+
 ## 部署
 
 供其他机器访问时，服务须放在 HTTPS 反向代理和 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) 之后。谁能登录由 Access 的策略决定，应用自己不设密码，只核对 Access 附在每个请求上的签名凭据和邮箱。
@@ -110,7 +112,7 @@ npm run build && npm run test:ui   # 用本机 Chrome，或以 CHROME_PATH 指�
 | `server/provider.ts` | 模型接口、失败分类与模拟模型 |
 | `server/deepseek.ts` / `server/subq.ts` | 调用 DeepSeek 和 SubQ |
 | `server/demo.ts` | 首页的示例讨论 |
-| `server/replay.ts` / `server/scenes.ts` | 用真实模型回放编好的情境 |
+| `server/replay*.ts` / `server/scenes*.ts` | 用真实模型回放编好的情境 |
 | `server/http.ts` | 本机接口与静态页面 |
 | `server/access.ts` | 核对 Cloudflare Access 的签名身份 |
 | `server/config.ts` | 读取并核对环境变量 |
