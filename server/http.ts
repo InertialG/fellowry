@@ -1,0 +1,175 @@
+import { readFile } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { extname, join, normalize, sep } from 'node:path'
+import type { Engine } from './engine.ts'
+import { MODELS } from './provider.ts'
+import { AppError, type Store } from './store.ts'
+
+const MAX_BODY = 256 * 1024
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+}
+
+type Handler = (params: string[], body: Fields) => unknown
+
+export function createApp(store: Store, engine: Engine, staticDir: string): Server {
+  const routes: [method: string, pattern: RegExp, handler: Handler][] = [
+    ['GET', /^\/api\/state$/, () => ({ models: MODELS, agents: store.listAgents(), threads: store.listThreads() })],
+    ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
+    ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) =>
+      store.updateAgent(id!, { expectedVersion: body.integer('expectedVersion'), ...agentFields(body) })],
+    ['POST', /^\/api\/threads$/, (_, body) =>
+      store.createThread({ title: body.text('title', 100), background: body.optionalText('background', 20_000) })],
+    ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
+    ['PATCH', /^\/api\/threads\/([^/]+)$/, ([id], body) =>
+      store.updateBackground(id!, {
+        expectedVersion: body.integer('expectedVersion'), background: body.string('background', 20_000),
+      })],
+    ['POST', /^\/api\/threads\/([^/]+)\/members$/, ([id], body) => store.invite(id!, body.optionalText('agentId', 100))],
+    ['DELETE', /^\/api\/threads\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => {
+      store.removeMember(id!, agentId!)
+      return {}
+    }],
+    ['POST', /^\/api\/threads\/([^/]+)\/preview$/, ([id], body) =>
+      store.preview(id!, {
+        agentId: body.text('agentId', 100), text: body.optionalString('text', 20_000), retryOf: body.optionalText('retryOf', 100),
+      })],
+    ['POST', /^\/api\/threads\/([^/]+)\/turns$/, ([id], body) =>
+      store.createTurn(id!, {
+        operationId: body.text('operationId', 100),
+        expectedVersion: body.integer('expectedVersion'),
+        targets: body.objects('targets').map((item) => ({
+          agentId: item.text('agentId', 100), configVersion: item.integer('configVersion'),
+        })),
+        text: body.optionalText('text', 20_000),
+        retryOf: body.optionalText('retryOf', 100),
+      })],
+    ['GET', /^\/api\/turns\/([^/]+)$/, ([id]) => store.turn(id!)],
+    ['POST', /^\/api\/turns\/([^/]+)\/stop$/, ([id]) => store.stopTurn(id!)],
+  ]
+
+  return createServer(async (request, response) => {
+    try {
+      // 服务没有登录，只接受本机地址，防止外部网页借域名重绑定读取内容。
+      if (!isLocalHost(request.headers.host)) throw new AppError(403, 'host_not_allowed', '只接受本机访问')
+      const path = (request.url ?? '/').split('?')[0]!
+      if (!path.startsWith('/api/')) return await serveStatic(staticDir, path, request, response)
+
+      const matches = routes.filter(([, pattern]) => pattern.test(path))
+      if (matches.length === 0) throw new AppError(404, 'not_found', '没有这个接口')
+      const route = matches.find(([method]) => method === request.method)
+      if (!route) throw new AppError(405, 'method_not_allowed', '不支持的请求方法')
+      const body = request.method === 'GET' ? new Fields({}) : await readBody(request)
+      const result = route[2](route[1].exec(path)!.slice(1), body)
+      if (request.method !== 'GET') engine.sync()
+      send(response, 200, result)
+    } catch (error) {
+      if (response.headersSent) return void response.destroy()
+      if (error instanceof AppError) {
+        return send(response, error.status, { error: error.code, message: error.message, ...error.details })
+      }
+      console.error(`请求处理异常：${error instanceof Error ? error.stack : 'unknown'}`)
+      send(response, 500, { error: 'internal', message: '服务内部错误' })
+    }
+  })
+}
+
+function agentFields(body: Fields) {
+  return {
+    name: body.optionalText('name', 50),
+    intro: body.optionalString('intro', 500),
+    instructions: body.optionalString('instructions', 10_000),
+    modelId: body.optionalText('modelId', 100),
+  }
+}
+
+/** 逐字段校验不可信输入。text 要求非空，string 允许空字符串。 */
+class Fields {
+  readonly #values: Record<string, unknown>
+  constructor(values: Record<string, unknown>) {
+    this.#values = values
+  }
+  string(key: string, max: number): string {
+    const value = this.#values[key]
+    if (typeof value !== 'string' || value.length > max) throw invalid(key)
+    return value
+  }
+  text(key: string, max: number): string {
+    const value = this.string(key, max).trim()
+    if (value === '') throw invalid(key)
+    return value
+  }
+  optionalString(key: string, max: number): string | undefined {
+    return this.#values[key] === undefined ? undefined : this.string(key, max)
+  }
+  optionalText(key: string, max: number): string | undefined {
+    return this.#values[key] === undefined ? undefined : this.text(key, max)
+  }
+  integer(key: string): number {
+    const value = this.#values[key]
+    if (!Number.isSafeInteger(value)) throw invalid(key)
+    return value as number
+  }
+  objects(key: string): Fields[] {
+    const value = this.#values[key]
+    if (!Array.isArray(value) || !value.every(isObject)) throw invalid(key)
+    return value.map((item) => new Fields(item))
+  }
+}
+
+function invalid(key: string): AppError {
+  return new AppError(400, 'invalid_field', `字段 ${key} 缺失、为空或超出长度`, { field: key })
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+async function readBody(request: IncomingMessage): Promise<Fields> {
+  // 要求 JSON 类型，使其他网站的跨域写请求必须先过预检，而本服务不应答预检。
+  if (request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json') {
+    throw new AppError(415, 'json_required', '请求需为 JSON')
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    size += chunk.length
+    if (size > MAX_BODY) throw new AppError(413, 'body_too_large', '内容过长')
+    chunks.push(chunk)
+  }
+  let value: unknown
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+  } catch {
+    throw new AppError(400, 'invalid_json', 'JSON 格式有误')
+  }
+  if (!isObject(value)) throw new AppError(400, 'invalid_json', '请求内容需为对象')
+  return new Fields(value)
+}
+
+function isLocalHost(host: string | undefined): boolean {
+  return host !== undefined && LOCAL_HOSTS.has(host.replace(/:\d+$/, ''))
+}
+
+function send(response: ServerResponse, status: number, value: unknown): void {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.end(JSON.stringify(value))
+}
+
+async function serveStatic(root: string, path: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (request.method !== 'GET') throw new AppError(405, 'method_not_allowed', '不支持的请求方法')
+  let relative: string
+  try {
+    relative = path === '/' ? 'index.html' : normalize(decodeURIComponent(path)).replace(/^[/\\]+/, '')
+  } catch {
+    throw new AppError(400, 'invalid_path', '路径有误')
+  }
+  const type = TYPES[extname(relative)]
+  if (!type || relative.split(sep).includes('..')) throw new AppError(404, 'not_found', '找不到页面')
+  const content = await readFile(join(root, relative)).catch(() => {
+    throw new AppError(404, 'not_found', path === '/' ? '页面尚未构建，请先运行 npm run build' : '找不到页面')
+  })
+  response.writeHead(200, { 'content-type': type })
+  response.end(content)
+}
