@@ -15,10 +15,33 @@ type Handler = (params: string[], body: Fields) => unknown
 
 export function createApp(store: Store, engine: Engine, staticDir: string): Server {
   const routes: [method: string, pattern: RegExp, handler: Handler][] = [
-    ['GET', /^\/api\/state$/, () => ({ models: MODELS, agents: store.listAgents(), threads: store.listThreads() })],
+    ['GET', /^\/api\/state$/, () => ({
+      models: MODELS, agents: store.listAgents(), threads: store.listThreads(), experiences: store.listExperiences(),
+    })],
     ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
     ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) =>
       store.updateAgent(id!, { expectedVersion: body.integer('expectedVersion'), ...agentFields(body) })],
+    ['DELETE', /^\/api\/agents\/([^/]+)$/, ([id], body) => {
+      store.deleteAgent(id!, body.objects('experiences').map(experienceRef))
+      return {}
+    }],
+    ['POST', /^\/api\/experiences$/, (_, body) =>
+      store.createExperience({
+        text: body.text('text', 20_000), condition: body.optionalString('condition', 500)?.trim(),
+        ownerId: owner(body), sourceMessageId: body.optionalText('sourceMessageId', 100),
+      })],
+    ['PATCH', /^\/api\/experiences\/([^/]+)$/, ([id], body) =>
+      store.updateExperience(id!, {
+        expectedVersion: body.integer('expectedVersion'),
+        text: body.optionalText('text', 20_000), condition: body.optionalString('condition', 500)?.trim(),
+        ownerId: body.has('scope') ? owner(body) : undefined,
+        enabled: body.has('enabled') ? body.boolean('enabled') : undefined,
+      })],
+    ['DELETE', /^\/api\/experiences\/([^/]+)$/, ([id], body) => {
+      store.deleteExperience(id!, body.integer('expectedVersion'))
+      return {}
+    }],
+    ['GET', /^\/api\/trial$/, () => store.trialEvents()],
     ['POST', /^\/api\/threads$/, (_, body) =>
       store.createThread({ title: body.text('title', 100), background: body.optionalText('background', 20_000) })],
     ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
@@ -26,6 +49,11 @@ export function createApp(store: Store, engine: Engine, staticDir: string): Serv
       store.updateBackground(id!, {
         expectedVersion: body.integer('expectedVersion'), background: body.string('background', 20_000),
       })],
+    ['DELETE', /^\/api\/threads\/([^/]+)$/, ([id], body) => {
+      store.deleteThread(id!, body.objects('experiences').map((item) => ({ ...experienceRef(item), keep: item.boolean('keep') })))
+      return {}
+    }],
+    ['POST', /^\/api\/threads\/([^/]+)\/archive$/, ([id], body) => store.setArchived(id!, body.boolean('archived'))],
     ['POST', /^\/api\/threads\/([^/]+)\/members$/, ([id], body) => store.invite(id!, body.optionalText('agentId', 100))],
     ['DELETE', /^\/api\/threads\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => {
       store.removeMember(id!, agentId!)
@@ -34,6 +62,7 @@ export function createApp(store: Store, engine: Engine, staticDir: string): Serv
     ['POST', /^\/api\/threads\/([^/]+)\/preview$/, ([id], body) =>
       store.preview(id!, {
         agentId: body.text('agentId', 100), text: body.optionalString('text', 20_000), retryOf: body.optionalText('retryOf', 100),
+        excluded: body.objects('excluded').map((item) => item.text('id', 100)),
       })],
     ['POST', /^\/api\/threads\/([^/]+)\/turns$/, ([id], body) =>
       store.createTurn(id!, {
@@ -43,6 +72,7 @@ export function createApp(store: Store, engine: Engine, staticDir: string): Serv
         targets: body.objects('targets').map((item) => ({
           agentId: item.text('agentId', 100), configVersion: item.integer('configVersion'),
         })),
+        experiences: body.objects('experiences').map(experienceRef),
         text: body.optionalText('text', 20_000),
         retryOf: body.optionalText('retryOf', 100),
       })],
@@ -85,6 +115,18 @@ function agentFields(body: Fields) {
   }
 }
 
+function experienceRef(item: Fields) {
+  return { id: item.text('id', 100), version: item.integer('version') }
+}
+
+/** 归属必须明说，缺失时不能默认成所有成员。 */
+function owner(body: Fields): string | null {
+  const scope = body.text('scope', 10)
+  if (scope === 'all') return null
+  if (scope === 'agent') return body.text('agentId', 100)
+  throw invalid('scope')
+}
+
 /** 逐字段校验不可信输入。text 要求非空，string 允许空字符串。 */
 class Fields {
   readonly #values: Record<string, unknown>
@@ -111,6 +153,14 @@ class Fields {
     const value = this.#values[key]
     if (!Number.isSafeInteger(value)) throw invalid(key)
     return value as number
+  }
+  has(key: string): boolean {
+    return this.#values[key] !== undefined
+  }
+  boolean(key: string): boolean {
+    const value = this.#values[key]
+    if (typeof value !== 'boolean') throw invalid(key)
+    return value
   }
   objects(key: string): Fields[] {
     const value = this.#values[key]

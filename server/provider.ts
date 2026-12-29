@@ -40,10 +40,11 @@ export function simulatedProvider(defaultDelayMs = 1500): Provider {
       if (request.question.includes('[失败]')) throw new Error('simulated failure')
 
       const lines = [`（模拟回复）我是${request.agentName}，收到的问题是：「${request.question}」`]
-      lines.push(`本次读到固定背景 ${request.background.length} 字、本讨论此前的消息 ${request.history.length} 条。`)
+      lines.push(`本次读到固定背景 ${request.background.length} 字、本讨论此前的消息 ${request.history.length} 条、经验 ${request.experiences.length} 条。`)
       if (model === 'sim-detailed') {
         if (request.background) lines.push(`背景原文：${request.background}`)
         if (request.instructions) lines.push(`我的工作说明：${request.instructions}`)
+        for (const item of request.experiences) lines.push(`带入的经验：${item}`)
         for (const item of request.history) lines.push(`- ${item.author}：${item.text.slice(0, 40)}`)
       }
       const text = lines.join('\n')

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
-import { api, type Agent, type State } from './api.ts'
+import { api, type Act, type Agent, type State } from './api.ts'
+import { DeleteMember, ExperienceList } from './experiences.tsx'
 
 export function MemberPage({ agent, state, act }: {
-  agent: Agent; state: State; act: (work: () => Promise<unknown>) => Promise<boolean>
+  agent: Agent; state: State; act: Act
 }) {
   // 编辑从打开时的版本开始，保存时由服务端发现冲突。
   const [draft, setDraft] = useState(agent)
@@ -44,7 +45,13 @@ export function MemberPage({ agent, state, act }: {
       )}
       <h3>参与的讨论</h3>
       {threads.length === 0 && <p className="hint">目前没有参与任何讨论。</p>}
-      <ul>{threads.map((thread) => <li key={thread.id}><a href={`#thread/${thread.id}`}>{thread.title}</a></li>)}</ul>
+      <ul>{threads.map((thread) => <li key={thread.id}><a href={`#thread/${thread.id}`}>{thread.title}</a>{thread.archivedAt !== null && '（已归档）'}</li>)}</ul>
+      <section aria-label="个人经验">
+        <h3>个人经验</h3>
+        <p className="hint">只提供给{agent.name}。所有成员共享的经验在<a href="#experiences">经验页</a>。</p>
+        <ExperienceList state={state} act={act} newFor={agent.id} items={state.experiences.filter((item) => item.ownerId === agent.id)} />
+      </section>
+      <DeleteMember agent={agent} state={state} act={act} />
     </article>
   )
 }
