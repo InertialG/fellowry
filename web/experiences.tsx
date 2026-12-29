@@ -1,5 +1,6 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type Act, type Agent, type Experience, type Provided, type State } from './api.ts'
+import { PageBar } from './ui.tsx'
 
 type Draft = { text: string; condition: string; scope: '' | 'all' | 'agent'; agentId: string }
 
@@ -19,6 +20,8 @@ export function ExperienceEditor({ state, act, existing, text = '', sourceMessag
   /** 从打开时的版本开始编辑，别处的改动由服务端发现。 */
   const [version, setVersion] = useState(existing?.version)
   const [saving, setSaving] = useState(false)
+  const root = useRef<HTMLFormElement>(null)
+  useEffect(() => { root.current?.scrollIntoView({ block: 'nearest' }) }, [])
   const set = (change: Partial<Draft>) => setDraft({ ...draft, ...change })
   const complete = draft.text.trim() !== '' && (draft.scope === 'all' || (draft.scope === 'agent' && draft.agentId !== ''))
 
@@ -38,7 +41,7 @@ export function ExperienceEditor({ state, act, existing, text = '', sourceMessag
   }
 
   return (
-    <form className="panel" onSubmit={save} aria-label={existing ? '编辑经验' : '保存经验'}>
+    <form ref={root} className="panel" onSubmit={save} aria-label={existing ? '编辑经验' : '保存经验'}>
       {/* 保存期间不可编辑，避免新改动被当成已保存。 */}
       <fieldset className="stack" disabled={saving}>
         <label>经验内容
@@ -47,7 +50,7 @@ export function ExperienceEditor({ state, act, existing, text = '', sourceMessag
         <label>什么时候适用（可不填）
           <input maxLength={500} placeholder="例如：探索产品方向时" value={draft.condition} onChange={(event) => set({ condition: event.target.value })} />
         </label>
-        <div role="radiogroup" aria-label="谁来遵循" className="options">
+        <div role="radiogroup" aria-label="谁来遵循" className="options choices">
           <span>谁来遵循</span>
           <label><input type="radio" name="scope" checked={draft.scope === 'all'} onChange={() => set({ scope: 'all' })} />所有成员</label>
           <label><input type="radio" name="scope" checked={draft.scope === 'agent'} onChange={() => set({ scope: 'agent' })} />仅一位成员</label>
@@ -58,6 +61,7 @@ export function ExperienceEditor({ state, act, existing, text = '', sourceMessag
             </select>
           )}
         </div>
+        {draft.scope === '' && <p className="hint">选好由谁遵循后才能保存。</p>}
         {draft.scope === 'all' && <p className="hint">以后新建的成员也会得到这条经验。</p>}
         {draft.scope === 'agent' && <p className="hint">只会提供给这位成员。成员在讨论里公开说出的内容，其他人仍能看到。</p>}
         <div className="row"><button className="primary" disabled={!complete}>保存经验</button><button type="button" onClick={onClose}>取消</button></div>
@@ -142,7 +146,7 @@ export function ExperiencePage({ state, act }: { state: State; act: Act }) {
   const items = state.experiences.filter((item) => filter === '' || (filter === 'all' ? item.ownerId === null : item.ownerId === filter))
   return (
     <article>
-      <h2>经验</h2>
+      <PageBar title="经验" />
       <label className="row">筛选
         <select value={filter} onChange={(event) => setFilter(event.target.value)}>
           <option value="">全部</option>

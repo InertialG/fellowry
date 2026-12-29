@@ -8,11 +8,11 @@ export function Consent({ provider, disclosure, act, onAgreed }: {
     if (await act(() => api('POST', '/consents', { provider, disclosure: disclosure.version }))) onAgreed()
   }
   return (
-    <section aria-label="发送说明" className="stack">
+    <section aria-label="发送说明" className="consent">
       <p>首次使用 {provider} 前请确认：每次提问会发送问题、固定背景、本讨论此前的消息、成员的名字和工作说明，以及勾选的经验。</p>
       <p>{disclosure.text}</p>
       <p>{disclosure.links.map((link) => <a key={link.url} href={link.url} target="_blank" rel="noreferrer">{link.label}</a>)}</p>
-      <div className="row"><button type="button" onClick={agree}>同意发送给 {provider}</button></div>
+      <div className="row"><button type="button" className="primary" onClick={agree}>同意发送给 {provider}</button></div>
     </section>
   )
 }
