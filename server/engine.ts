@@ -71,6 +71,8 @@ export class Engine {
     this.#store.finishRound(running.round.id, 'stopped', reason)
     running.control.abort()
     this.#rounds.delete(roomId)
+    // 说到一半的也并回了记忆，照样整理。等一下再做：可能是要删掉这个讨论才停的。
+    queueMicrotask(() => this.tidy(roomId))
   }
 
   close(reason = 'server_restarted'): void {
@@ -173,18 +175,19 @@ export class Engine {
       quit.abort()
     }
     this.#live?.changed()
-    this.#tidy(roomId)
+    this.tidy(roomId)
   }
 
   /** 用户从几支里挑中一支。 */
   choose(forkId: string): void {
     this.#store.choose(forkId)
     const { roomId } = this.#store.fork(forkId)!
-    this.#tidy(roomId!)
+    this.tidy(roomId!)
   }
 
   /** 说完之后：更新公共记录，整理太长的主干。没开口的成员读过的内容也会并回，所以每位都看一下。 */
-  #tidy(roomId: string): void {
+  tidy(roomId: string): void {
+    if (this.#closed) return
     const members = this.#store.members(roomId)
     if (members.length === 0) return
     this.#record(roomId, members[0]!)
@@ -256,7 +259,7 @@ export class Engine {
     if (this.#flush.get(round.roomId) === flush) this.#flush.delete(round.roomId)
     if (flushed) return true
     if ('error' in result) {
-      if (keep(result.usage)) return result
+      if (keep(result.usage)) { this.tidy(round.roomId); return result }
       store.dropFork(forkId, signal.aborted ? 'dropped' : 'failed', result.usage, signal.aborted ? '' : result.error)
       return result
     }

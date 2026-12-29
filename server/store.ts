@@ -254,8 +254,10 @@ export class Store {
       if (!this.#get('SELECT 1 FROM posts WHERE room_id = ? AND seq = ?', id, seq)) throw new AppError(404, 'post_not_found', '找不到这条发言')
       const next = randomUUID()
       const now = Date.now()
+      // 原来的讨论还没整理进公共记录的发言，在这边也留着待整理。
+      const { recorded } = this.#get<{ recorded: number }>('SELECT recorded_seq AS recorded FROM rooms WHERE id = ?', id)!
       this.#run('INSERT INTO rooms (id, title, notice, parent_id, parent_seq, recorded_seq, demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        next, title, source.notice, id, seq, seq, source.demo, now)
+        next, title, source.notice, id, seq, Math.min(seq, recorded), source.demo, now)
       for (const post of this.posts(id).filter((item) => item.seq <= seq)) {
         this.#run('INSERT INTO posts (id, room_id, seq, agent_id, author, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           randomUUID(), next, post.seq, post.agentId, post.author, post.kind, post.text, post.createdAt)

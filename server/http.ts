@@ -68,7 +68,11 @@ export function createApp(store: Store, engine: Engine, live: Live, staticDir: s
     ['DELETE', /^\/api\/rooms\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => done(store.leave(id!, agentId!))],
     ['POST', /^\/api\/rooms\/([^/]+)\/facts$/, ([id], body) => store.addFact(id!, body.text('text', 500))],
     ['DELETE', /^\/api\/facts\/([^/]+)$/, ([id]) => done(store.deleteFact(id!))],
-    ['POST', /^\/api\/rooms\/([^/]+)\/branch$/, ([id], body) => store.branchRoom(id!, body.integer('seq'), body.text('title', 100))],
+    ['POST', /^\/api\/rooms\/([^/]+)\/branch$/, ([id], body) => {
+      const room = store.branchRoom(id!, body.integer('seq'), body.text('title', 100))
+      engine.tidy(room.id)
+      return room
+    }],
     ['POST', /^\/api\/rooms\/([^/]+)\/say$/, ([id], body) => {
       const input = { operationId: body.text('operationId', 100), text: body.text('text', 20_000), targetId: body.optionalText('targetId', 100), wide: body.optionalText('mode', 10) === 'wide' }
       return begin(id!, input.operationId, () => store.say(id!, input))

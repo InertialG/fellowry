@@ -326,6 +326,30 @@ test('决定期间成员全部换了人，由新来的回答', async () => {
   assert.deepEqual(said(room), ['用户：问题', '丙：丙的回答'])
 })
 
+test('公共记录还没整理完就另开讨论，剩下的在新讨论里接着整理', async () => {
+  const room = open('讨论', '甲')
+  const slow = gate()
+  answer = (call) => (call.kind === 'record' ? slow.promise : undefined)
+  await say(room, '预算是三万')
+  const branch = store.branchRoom(room.id, 2, '另一条路')
+  answer = (call) => (call.kind === 'record' && lastOf(call).includes('三万') ? '{"add":["预算三万"],"drop":[]}' : undefined)
+  engine.tidy(branch.id); await pause(1)
+  assert.deepEqual(store.facts(branch.id).map((item) => item.text), ['预算三万'])
+  slow.resolve('{"add":[],"drop":[]}')
+})
+
+test('说到一半被停下，留下的部分也会整理', async () => {
+  const room = open('讨论', '甲')
+  answer = (call, onText) => {
+    if (call.kind !== 'speak') return undefined
+    onText?.('说到一半')
+    return gate().promise
+  }
+  begin(room, '问题'); await pause(1)
+  engine.stop(room.id); await pause(1)
+  assert.match(lastOf(calls.find((call) => call.kind === 'record')!), /说到一半/)
+})
+
 test('两轮挨得很近时，公共记录一份一份整理，改掉的决定不会被旧结果写回来', async () => {
   const room = open('发布', '甲')
   const slow = gate()
