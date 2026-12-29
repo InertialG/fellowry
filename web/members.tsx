@@ -1,9 +1,9 @@
-import { Leaf, Plus, UserMinus, UserPlus } from 'lucide-react'
+import { Check, Leaf, Plus, Trash2, UserMinus, UserPlus } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { api, type Act, type Agent, type State, type ThreadDetail } from './api.ts'
 import { Avatar, Button, Drawer, Field, inputStyle, Modal } from './components/ui.tsx'
 import { inUse } from './experiences.tsx'
-import { ROLES } from './roles.ts'
+import { ROLES } from '../core/roles.ts'
 
 const personalOf = (state: State, agentId: string) => state.experiences.filter((item) => item.ownerId === agentId && inUse(item))
 
@@ -72,13 +72,14 @@ export function Invite({ detail, state, act, onClose }: { detail: ThreadDetail; 
   )
 }
 
-/** 讨论的成员和固定背景。 */
+/** 讨论的成员，和大家都看得到的公共状态。 */
 export function ThreadInfo({ detail, state, act, onClose, onInvite }: { detail: ThreadDetail; state: State; act: Act; onClose: () => void; onInvite: () => void }) {
   const [removing, setRemoving] = useState<Agent | null>(null)
+  const [sealed, setSealed] = useState(detail.sealed === 1)
   const archived = detail.archivedAt !== null
   const active = detail.latestTurn?.status === 'active'
   return (
-    <Drawer open onClose={onClose} title="成员和背景">
+    <Drawer open onClose={onClose} title="成员和公告">
       <div className="grid gap-6 px-5 pb-6 pt-2">
         <section aria-label="成员">
           <ul className="grid gap-1">
@@ -96,6 +97,11 @@ export function ThreadInfo({ detail, state, act, onClose, onInvite }: { detail: 
           {!archived && <Button className="mt-2 w-full" onClick={onInvite}><UserPlus />邀请成员</Button>}
         </section>
         <Background detail={detail} act={act} />
+        <Notes detail={detail} act={act} />
+        <label className="flex items-start gap-2.5 text-sm leading-6">
+          <input type="checkbox" className="mt-1 size-4 shrink-0 accent-primary" checked={sealed} onChange={(event) => { setSealed(event.target.checked); void act(() => api('POST', `/threads/${detail.id}/sealed`, { sealed: event.target.checked })).then((done) => { if (!done) setSealed(detail.sealed === 1) }) }} />
+          <span>这里的事不带到别处<span className="block text-xs leading-5 text-muted-foreground">平时，成员在别的讨论里发现与这里有关的问题时，会主动说出来。</span></span>
+        </label>
       </div>
       {removing && (
         <Modal open onClose={() => setRemoving(null)} title={`把${removing.name}移出讨论？`} description={`说过的话和个人经验会保留，之后可以再邀请。${active ? '正在生成的回答会作废。' : ''}`}>
@@ -106,6 +112,40 @@ export function ThreadInfo({ detail, state, act, onClose, onInvite }: { detail: 
         </Modal>
       )}
     </Drawer>
+  )
+}
+
+const KIND = { fact: '事实', decision: '决定', open: '待定' } as const
+
+/** 讨论里记下的事实和决定。很久没参与的成员靠它跟上，不必读完全部发言。 */
+function Notes({ detail, act }: { detail: ThreadDetail; act: Act }) {
+  const [text, setText] = useState('')
+  const locked = detail.archivedAt !== null
+  const add = async (event: FormEvent) => {
+    event.preventDefault()
+    if (await act(() => api('POST', `/threads/${detail.id}/notes`, { text }))) setText('')
+  }
+  return (
+    <section aria-label="事实和决定" className="grid gap-2">
+      <h3 className="text-sm font-medium">事实和决定</h3>
+      <p className="text-xs leading-5 text-muted-foreground">讨论停下来后自动记下。你确认过的，每位成员每次都会看到；没确认的，只给久没参与的成员补课时参考。</p>
+      <ul className="grid gap-1.5">
+        {detail.notes.map((note) => (
+          <li key={note.id} className="flex items-start gap-1 rounded-lg bg-muted py-1.5 pl-3 pr-1 text-sm leading-6">
+            <span className="min-w-0 flex-1">{note.text}<small className="block text-xs text-muted-foreground">{KIND[note.kind]}{note.confirmed === 1 && '，已确认'}
+              {note.sourceMessageId && <a className="ml-2 text-primary underline-offset-2 hover:underline" href={`#thread/${detail.id}/${note.sourceMessageId}`}>原话</a>}</small></span>
+            {!locked && note.confirmed === 0 && <Button variant="ghost" size="icon-sm" aria-label={`确认：${note.text}`} onClick={() => act(() => api('POST', `/notes/${note.id}/confirm`))}><Check /></Button>}
+            {!locked && <Button variant="ghost" size="icon-sm" aria-label={`删除：${note.text}`} onClick={() => act(() => api('DELETE', `/notes/${note.id}`))}><Trash2 /></Button>}
+          </li>
+        ))}
+      </ul>
+      {!locked && (
+        <form className="flex gap-2" onSubmit={add}>
+          <input aria-label="写一条事实或决定" maxLength={500} className={inputStyle} placeholder="例如：预算定为两万" value={text} onChange={(event) => setText(event.target.value)} />
+          <Button type="submit" disabled={text.trim() === ''}>记下</Button>
+        </form>
+      )}
+    </section>
   )
 }
 
@@ -122,10 +162,10 @@ function Background({ detail, act }: { detail: ThreadDetail; act: Act }) {
   }
   return (
     <form className="grid gap-2" onSubmit={save}>
-      <Field label="固定背景" hint="每次提问都会带上，例如目标、限制和已经定下来的事。">
+      <Field label="公告" hint="每位成员每次都会看到，例如目标和限制。">
         <textarea rows={6} maxLength={20000} disabled={detail.archivedAt !== null} className={`${inputStyle} leading-6`} value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} />
       </Field>
-      {draft.text !== draft.base && <Button type="submit" variant="primary" className="justify-self-end">保存背景</Button>}
+      {draft.text !== draft.base && <Button type="submit" variant="primary" className="justify-self-end">保存公告</Button>}
     </form>
   )
 }

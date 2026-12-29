@@ -13,6 +13,8 @@ export type Config = {
   access: AccessConfig | null
   /** 为空时只能使用模拟模型。 */
   deepseek: { apiKey: string; baseUrl: string } | null
+  /** 为空时由成员所用的供应商给候选打分。 */
+  subqKey: string | null
   /** 讨论安静多久后总结经验。 */
   quietMs: number
 }
@@ -48,11 +50,15 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
   if (!(quietSeconds >= 0 && quietSeconds <= 86_400)) throw new Error('FELLOWRY_QUIET_SECONDS 需为 0 到 86400 的数')
 
   const database = value('FELLOWRY_DB') ?? fileURLToPath(new URL('../data/fellowry.db', import.meta.url))
-  const apiKey = value('DEEPSEEK_API_KEY')?.trim() || undefined
-  // 报错时不带出密钥内容。
-  if (apiKey !== undefined && !/^[\x21-\x7e]+$/.test(apiKey)) throw new Error('DEEPSEEK_API_KEY 含有空白或非 ASCII 字符')
+  const key = (name: string) => {
+    const text = value(name)?.trim() || undefined
+    // 报错时不带出密钥内容。
+    if (text !== undefined && !/^[\x21-\x7e]+$/.test(text)) throw new Error(`${name} 含有空白或非 ASCII 字符`)
+    return text
+  }
+  const apiKey = key('DEEPSEEK_API_KEY')
   const deepseek = apiKey === undefined ? null : { apiKey, baseUrl: deepseekUrl(value('DEEPSEEK_BASE_URL')) }
-  return { database, port, host, publicHostname, access, deepseek, quietMs: quietSeconds * 1000 }
+  return { database, port, host, publicHostname, access, deepseek, subqKey: key('SUBQ_API_KEY') ?? null, quietMs: quietSeconds * 1000 }
 }
 
 /** 地址固定为官方接口，只允许测试时改到本机的假服务。 */

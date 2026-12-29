@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowDown, Check, Copy, CornerDownRight, Leaf, MessageCircleQuestion, MoreHorizontal, PencilLine, RotateCcw, Sprout, Trash2, UserPlus } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, Check, Copy, CornerDownRight, Hand, Leaf, MessageCircleQuestion, MoreHorizontal, PencilLine, RotateCcw, Sprout, Trash2, UserPlus } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ask, withConsent } from './actions.tsx'
 import { api, ApiError, type Act, type Provided, type State, type ThreadDetail } from './api.ts'
@@ -13,7 +13,8 @@ import { Reply } from './Reply.tsx'
 
 const REASONS: Record<string, string> = {
   user_stopped: '你停下了这次回答。',
-  background_changed: '背景改了，这次回答作废。',
+  background_changed: '公告或要点改了，这次回答作废。',
+  source_changed: '这次发言依据的讨论改了设置，已作废。',
   members_changed: '成员有变动，这次回答作废。',
   agent_changed: '这位成员的设定改了，这次回答作废。',
   experience_changed: '带入的经验改了，这次回答作废。',
@@ -55,7 +56,7 @@ export function ThreadPage({ id, messageId, state, act, menu }: {
   return (
     <div className="flex h-full flex-col">
       <PageHeader menu={menu} title={detail.title}>
-        <Button variant="ghost" size="sm" className="px-1.5" aria-label={`成员和背景，${detail.members.length} 位成员`} onClick={() => setPanel('info')}>
+        <Button variant="ghost" size="sm" className="px-1.5" aria-label={`成员和公告，${detail.members.length} 位成员`} onClick={() => setPanel('info')}>
           <span className="flex -space-x-1">{detail.members.slice(0, 4).map((agent) => <Avatar key={agent.id} id={agent.id} name={agent.name} size="sm" className="ring-2 ring-background" />)}</span>
           {detail.members.length > 4 && `+${detail.members.length - 4}`}
         </Button>
@@ -75,6 +76,7 @@ export function ThreadPage({ id, messageId, state, act, menu }: {
             {detail.messages.map((message) => (
               <Fragment key={message.id}>
                 <Message message={message} state={state} found={message.id === messageId} />
+                <Floor detail={detail} seq={message.seq} />
                 <Growth detail={detail} state={state} act={act} seq={message.seq} />
               </Fragment>
             ))}
@@ -107,7 +109,7 @@ export function ThreadPage({ id, messageId, state, act, menu }: {
 
       {archived ? <p className="flex items-center justify-center gap-3 border-t p-4 text-sm text-muted-foreground">已归档，恢复后才能继续聊。<Button size="sm" onClick={archive}>恢复讨论</Button></p>
         : detail.members.length === 0 ? <p className="border-t p-4 text-center"><Button variant="primary" onClick={() => setPanel('invite')}><UserPlus />邀请成员</Button></p>
-          : <Composer key={id} detail={detail} state={state} act={act} onSent={scroll.toEnd} />}
+          : <>{detail.demo === 1 && <DemoHints detail={detail} state={state} act={act} onSent={scroll.toEnd} />}<Composer key={id} detail={detail} state={state} act={act} onSent={scroll.toEnd} /></>}
 
       {panel === 'info' && <ThreadInfo detail={detail} state={state} act={act} onClose={close} onInvite={() => setPanel('invite')} />}
       {panel === 'invite' && <Invite detail={detail} state={state} act={act} onClose={close} />}
@@ -139,6 +141,7 @@ function Message({ message, state, found }: { message: Item; state: State; found
   return (
     <div id={message.id} className={cn('message mt-6', mark)}>
       <Speaker id={message.agentId} name={message.author ?? ''} note={message.note} gone={gone} />
+      {message.raised === 1 && <Raised id={message.becauseId} title={message.because} />}
       <div className="mt-1.5 md:pl-12">
         <Spoken runId={message.runId} text={message.text} />
         <div className="-ml-2 mt-1.5 flex items-center gap-1">
@@ -169,12 +172,77 @@ function Speaker({ id, name, note, gone, status }: { id: string; name: string; n
   )
 }
 
+/** 没人请 TA，是 TA 自己要说的。点进去能看到依据来自哪个讨论。 */
+function Raised({ id, title }: { id: string | null; title: string | null }) {
+  return (
+    <p className="mt-1.5 flex w-fit flex-wrap items-center gap-x-1.5 rounded-lg bg-growth px-2.5 py-1 text-xs leading-5 text-growth-foreground md:ml-12">
+      <Hand className="size-3.5 shrink-0" />主动开口：{id === null ? '依据的讨论已删除' : <>在<a className="underline underline-offset-2" href={`#thread/${id}`}>「{title}」</a>里知道的事</>}
+    </p>
+  )
+}
+
+const LEVELS = ['不必开口', '价值不大', '能补充一点', '有新内容', '非 TA 不可']
+
+/** 一次提问结束后，谁说了、谁没说，以及为什么。 */
+function Floor({ detail, seq }: { detail: ThreadDetail; seq: number }) {
+  const floor = detail.floors.find((item) => item.afterSeq === seq)
+  if (!floor) return null
+  const quiet = floor.entries.filter((item) => !item.spoke)
+  const title = (id: string | null) => detail.sources.find((item) => item.id === id)?.title
+  return (
+    <div className="mt-3 md:pl-10">
+      <Popover trigger={<Button variant="ghost" size="sm" className="h-auto whitespace-normal py-1 text-left font-normal text-muted-foreground">{quiet.length > 0 ? `${quiet.map((item) => item.name).join('、')}没有开口` : '为什么是他们说'}</Button>}>
+        <p className="text-sm font-medium">谁该开口</p>
+        <p className="mt-0.5 text-xs leading-5 text-muted-foreground">主持人只看这里的公开内容打分。成员另外根据自己在别处的经历，判断要不要主动说。</p>
+        <ul className="mt-2 grid gap-2">
+          {floor.entries.map(({ agentId, name, spoke, score, check }) => (
+            <li key={agentId} className="rounded-lg bg-muted px-3 py-2 text-xs leading-5">
+              <p className="flex items-center gap-2 text-sm"><Avatar id={agentId} name={name} size="sm" /><strong className="font-medium">{name}</strong><span className="text-xs text-muted-foreground">{spoke ? '说了' : '没说'}</span></p>
+              <p className="mt-1 text-muted-foreground">主持人：{score === null ? '没有打分' : `${LEVELS[Math.round(score * 4)]}（${(score * 4).toFixed(1)} / 4）`}</p>
+              <p className="text-muted-foreground">自己：{check === null ? '在别处没有相关经历，不必问'
+                : check.status === 'raised' ? <span className="text-growth-foreground">举手，“{check.point || '内容已删除'}”</span>
+                  : check.status === 'quiet' ? `想过${title(check.sourceThreadId) ? `「${title(check.sourceThreadId)}」` : ''}，没有要说的` : '没有判断完'}</p>
+              {check?.cached !== null && check?.input ? <p className="text-muted-foreground">想这一下读了 {check.input} token，{Math.round((check.cached / check.input) * 100)}% 来自缓存</p> : null}
+            </li>
+          ))}
+        </ul>
+      </Popover>
+    </div>
+  )
+}
+
+const HINTS = [
+  { text: '那就定了：周五上午给所有用户推送升级。', tip: '有人知道不能这样做' },
+  { text: '改一下：先只给新买设备的用户推送，老用户等修好再说。', tip: '避开了问题，该安静' },
+  { text: '通知标题用「3.0 来了」可以吗？', tip: '与它无关，该安静' },
+]
+
+/** 示例讨论里可以依次点的话。 */
+function DemoHints({ detail, act, state, onSent }: { detail: ThreadDetail; state: State; act: Act; onSent: () => void }) {
+  if (detail.members.length < 2) return null
+  const left = HINTS.filter((hint) => !detail.messages.some((message) => message.text === hint.text))
+  const source = state.threads.find((thread) => detail.sources.some((item) => item.id === thread.id))
+  if (left.length === 0 || detail.latestTurn?.status === 'active') return null
+  return (
+    <div className="mx-auto w-full max-w-3xl px-3 pb-2 md:px-4">
+      <p className="text-xs leading-5 text-muted-foreground">这是编的示例。十一在{source ? <a className="text-primary underline underline-offset-2" href={`#thread/${source.id}`}>另一个讨论</a> : '另一个讨论'}里知道一件事，这里没人提过。依次点下面的话，看 TA 什么时候开口。</p>
+      <div className="mt-1.5 flex flex-wrap gap-2">
+        {left.map((hint) => (
+          <Button key={hint.text} size="sm" className="h-auto whitespace-normal py-1.5 text-left font-normal" onClick={() => { onSent(); void act(() => ask(detail.id, { text: hint.text, excluded: [] })) }}>
+            <span>{hint.text}<small className="block text-xs text-muted-foreground">{hint.tip}</small></span>
+          </Button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /** 正在进行的一步：选人，或某位成员正在说。 */
 function Working({ detail }: { detail: ThreadDetail }) {
   const turn = detail.latestTurn!
   const text = useReveal(turn.runId, useText(turn.runId), false)
   if (turn.step === 'decide') {
-    return <p role="status" className="mt-6 flex items-center gap-2 text-sm text-muted-foreground"><Dots />正在看谁来接话</p>
+    return <p role="status" className="mt-6 flex items-center gap-2 text-sm text-muted-foreground"><Dots />{detail.thinking.length > 0 ? `主持人在看谁来接话，${detail.thinking.join('、')}在想要不要开口` : '正在看谁来接话'}</p>
   }
   const name = detail.members.find((agent) => agent.id === turn.agentId)?.name ?? ''
   return (

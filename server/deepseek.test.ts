@@ -34,7 +34,7 @@ const answer = (content: string, finish_reason: string | null = 'stop', usage: u
 
 const request: ModelRequest = {
   agentName: '甲', intro: '负责数据', instructions: '先给结论', others: [{ name: '乙', intro: '挑刺' }], background: '背景A',
-  experiences: ['经验一', '经验二'], question: '现在的问题', replies: [], handoff: '',
+  confirmed: [], catchup: null, experiences: ['经验一', '经验二'], question: '现在的问题', replies: [], handoff: '',
   history: [
     { author: null, own: false, text: '旧问题' },
     { author: '甲', own: true, text: '我的旧回答' },
@@ -141,7 +141,7 @@ test('确认前不发送任何内容；确认后得到真实供应商的回答�
   assert.equal(refused.error, 'consent_required')
   const { disclosure, provider } = refused
   assert.equal(provider, 'DeepSeek')
-  assert.match(disclosure.scope, /谁接着说[\s\S]*总结新的经验/)
+  assert.match(disclosure.scope, /要不要主动开口[\s\S]*谁接着说[\s\S]*总结新的经验/)
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: '旧版本' })).status, 409)
   assert.equal(deepseek.calls.length, 0)
 

@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { Engine } from './engine.ts'
 import { acceptLearned } from '../core/reflect.ts'
 import type { ModelRequest } from '../core/request.ts'
-import { ProviderError, SIMULATED_MODELS, type Call, type ModelResult, type Provider } from './provider.ts'
+import { ProviderError, SIMULATED_MODELS, chatOf, type Call, type ModelResult, type Provider } from './provider.ts'
 import { openDatabase } from './schema.ts'
 import { AppError, Store, type Agent, type ExperienceRef, type Thread } from './store.ts'
 
@@ -464,8 +464,13 @@ test('插话保留已经说出的部分；改背景则整段作废', async () =>
 
 // ---- 多人自动接话 ----
 
-const decide = (value: unknown) => provider.all.at(-1)!.resolve(typeof value === 'string' ? value : JSON.stringify(value))
-const pick = (id: string, text = '请说') => ({ action: 'agent', id, text })
+/** 回应最近一次打分请求。pick 给选中的人满分、其他人零分，over 给所有人零分。 */
+const decide = (value: string | ((ids: string[]) => object)) => {
+  const last = provider.all.findLast((item) => item.call.kind === 'decide')!
+  return last.resolve(typeof value === 'string' ? value : JSON.stringify(value(last.call.kind === 'decide' ? last.call.request.candidates.map((item) => item.id) : [])))
+}
+const pick = (id: string, text = '请说') => (ids: string[]) => ({ scores: Object.fromEntries(ids.map((item) => [item, { score: item === id ? 4 : 0, text }])) })
+const over = pick('')
 const kinds = () => provider.all.map((item) => item.call.kind)
 
 test('自动接话：第二位看得到前一位的回答，经验各带各的，主持人结束后等用户', async () => {
@@ -484,7 +489,7 @@ test('自动接话：第二位看得到前一位的回答，经验各带各的�
   const { request } = provider.calls[1]!
   assert.deepEqual([request.replies.map((item) => item.text), request.handoff, request.experiences], [['甲的回答'], '核对一下', ['乙的方法']])
   await provider.calls[1]!.resolve('乙的补充')
-  await decide({ action: 'stop', text: '说完了' })
+  await decide(over)
   assert.equal(status(turn), 'done')
   assert.deepEqual(texts(a), ['问题', '甲的回答', '乙的补充'])
   assert.equal(store.threadDetail(a.id).messages[2]!.note, '核对一下')
@@ -513,7 +518,7 @@ test('自动接话：最多三次发言；中途停止后不再安排下一位',
 test('自动接话：主持人的提问显示为消息；选人结果不合格时请第一位回答，已有回答则到此为止', async () => {
   store.invite(a.id, { name: '乙' })
   let turn = sendAuto(a, '问题')
-  await decide({ action: 'user', text: '比较哪个时间段？' })
+  await decide((ids) => ({ ...over(ids), question: '比较哪个时间段？' }))
   assert.deepEqual([status(turn), store.threadDetail(a.id).messages[1]!.kind], ['done', 'host'])
 
   turn = sendAuto(a, '去年')
@@ -689,7 +694,7 @@ test('选人失败时直接请问题里提到的成员，没提到就请第一�
 
 test('同样的做法可以扩大到全体成员，或只修正适用情况', () => {
   const request = {
-    members: [{ id: 'm1', name: '甲', intro: '' }], messages: [{ id: 's1', author: null, text: '大家都要', fresh: true }],
+    members: [{ id: 'm1', name: '甲', intro: '' }], messages: [{ id: 's1', author: null, text: '大家都要', fresh: true }], notes: [],
     known: [{ id: 'e1', owner: 'm1', text: '先列分母', condition: '核对时', replaceable: true }],
   }
   const accept = (change: object) => acceptLearned({ learned: [{ who: 'm1', text: '先列分母', when: '核对时', source: 's1', replaces: 'e1', ...change }] }, request)
@@ -771,4 +776,169 @@ test('成员的经历：参与的讨论、发言次数和带着经验回答的�
   const { threads, carried } = store.agentHistory(jia.id)
   assert.deepEqual([threads.map((item) => [item.title, item.replies, item.joined]).sort(), carried], [[['核查评审数据', 0, 1], ['研究产品方向', 1, 1]], 1])
   assert.equal(store.describeExperiences()[0]!.uses, 1)
+})
+
+// ---- 举手、公共状态和补课 ----
+
+const checks = () => provider.all.filter((item) => item.call.kind === 'check')
+const prompt = (call: Call) => chatOf(call)
+const RAISE = { deciding: '发布范围', fact: '会丢数据', applies: true, said: false, raise: true, weight: 9, point: '旧设备会丢数据' }
+const floor = (thread: Thread) => store.threadDetail(thread.id).floors.at(-1)!.entries
+
+/** 甲在 b 里说过一件事，a 里另有乙和丙。返回 a 的发送。 */
+async function twoThreads(question = '数据都没问题吧，那就发布') {
+  send(b, '数据核查得怎么样')
+  await provider.calls.at(-1)!.resolve('旧设备的数据会丢')
+  store.invite(a.id, { name: '乙' })
+  return sendAuto(a, question)
+}
+
+test('会控没请的成员，因为在别处知道的事主动开口；接着原来的上下文往下写；没有别处经历的不问', async () => {
+  const turn = await twoThreads()
+  // 乙没参加过别的讨论，知道的不比会控多，所以只问甲。会控和甲同时判断。
+  assert.equal(checks().length, 1)
+  const before = prompt(provider.all.find((item) => item.call.kind === 'reply')!.call)
+  const branch = prompt(checks()[0]!.call)
+  assert.deepEqual(branch.slice(0, before.length), before)
+  assert.deepEqual(branch[before.length], { role: 'assistant', content: '旧设备的数据会丢' })
+  // 会控看不到甲在别处的经历。
+  assert.ok(!JSON.stringify(provider.all.find((item) => item.call.kind === 'decide')!.call).includes('旧设备'))
+
+  await decide(pick('m2'))
+  await provider.calls.at(-1)!.resolve('乙：可以发布')
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  await decide(over)
+  const spoken = provider.all.at(-1)!
+  assert.equal(spoken.call.kind, 'speak')
+  assert.deepEqual(prompt(spoken.call).slice(0, branch.length), branch)
+  assert.match(prompt(spoken.call).at(-1)!.content, /乙：可以发布/)
+  spoken.stream('先别')
+  await spoken.resolve('先别全量发布')
+  await decide(over)
+  assert.equal(status(turn), 'done')
+  const last = store.threadDetail(a.id).messages.at(-1)!
+  assert.deepEqual([last.text, last.author, last.raised, last.becauseId], ['先别全量发布', '甲', 1, b.id])
+  assert.deepEqual(floor(a).map((item) => [item.name, item.spoke, item.check?.status]).toSorted(), [['乙', true, undefined], ['甲', true, 'raised']].toSorted())
+})
+
+test('没有要说的就保持安静；自相矛盾、不合格、超时和报错都不算举手，也不影响讨论', async () => {
+  for (const value of [{ ...RAISE, raise: false }, { ...RAISE, applies: false }, { ...RAISE, said: true }, { ...RAISE, fact: '' }, '不是 JSON', null]) {
+    const turn = await twoThreads()
+    await decide(pick('m2'))
+    await provider.calls.at(-1)!.resolve('回答')
+    await decide(over)
+    // 会控认为可以结束，但还要等甲判断完。
+    assert.equal(status(turn), 'active')
+    const check = checks().at(-1)!
+    await (value === null ? check.reject() : check.resolve(typeof value === 'string' ? value : JSON.stringify(value)))
+    assert.equal(status(turn), 'done')
+    assert.equal(provider.all.some((item) => item.call.kind === 'speak'), false)
+    assert.equal(floor(a).find((item) => item.name === '甲')!.spoke, false)
+    for (const agent of store.threadDetail(a.id).members.slice(1)) store.removeMember(a.id, agent.id)
+  }
+})
+
+test('会控正好选中还在判断的成员时，等 TA 想起来再开口', async () => {
+  await twoThreads()
+  await decide(pick('m1'))
+  assert.equal(kinds().filter((kind) => kind === 'reply' || kind === 'speak').length, 1)
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  assert.equal(provider.all.at(-1)!.call.kind, 'speak')
+})
+
+test('插话、停止、把依据设为不外传或删除后，举手作废，不留下内容', async () => {
+  const turn = await twoThreads()
+  store.stopTurn(turn.id)
+  engine.sync()
+  assert.equal(checks()[0]!.signal.aborted, true)
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  assert.equal(stored(RAISE.point), false)
+
+  const next = sendAuto(a, '数据没问题就发布')
+  await checks()[1]!.resolve(JSON.stringify(RAISE))
+  await decide(pick('m1'))
+  assert.equal(provider.all.at(-1)!.call.kind, 'speak')
+  store.setSealed(b.id, true)
+  engine.sync()
+  assert.deepEqual([status(next), store.turn(next.id).reason], ['superseded', 'source_changed'])
+  await provider.all.at(-1)!.resolve('迟到的提醒')
+  assert.equal(stored('迟到的提醒'), false)
+  // 之后不再依据它判断。
+  sendAuto(a, '数据没问题就发布')
+  assert.equal(checks().length, 2)
+  store.deleteThread(b.id, [])
+  assert.equal(stored(RAISE.point), false)
+})
+
+test('示例讨论与真实讨论互不影响，也不会从示例里学到经验', async () => {
+  const demo = store.createDemo()
+  assert.equal(store.threadDetail(demo.id).messages.length, 3)
+  sendAuto(demo, '周五给所有用户推送升级')
+  assert.deepEqual(checks().map((item) => item.call.kind === 'check' && item.call.request.from), ['旧设备迁移排查', '会员页改版'])
+  const engineer = store.listAgents().find((agent) => agent.name === '十一')!
+  store.invite(a.id, { agentId: engineer.id })
+  sendAuto(a, '升级以后旧设备的记录会不会丢')
+  assert.equal(checks().length, 2)
+})
+
+test('专门的决策模型失败时，改由成员所在的供应商打分；第一次使用前要确认', async () => {
+  const decider = { id: 'd', provider: '打分', model: 'd', label: '', disclosure: { version: '1', scope: '', text: '', links: [] } }
+  store = new Store(db, SIMULATED_MODELS, 90_000, decider)
+  const models: string[] = []
+  engine = new Engine(store, { complete: (model, ...rest) => { models.push(model); return provider.complete(model, ...rest) } })
+  store.invite(a.id, { name: '乙' })
+  assert.throws(() => sendAuto(a, '问题'), code('consent_required'))
+  store.consent('打分', '1')
+  sendAuto(a, '问题')
+  await provider.all.at(-1)!.reject()
+  assert.deepEqual(models, ['d', 'sim-brief'])
+  await decide(pick('m2'))
+  assert.equal(provider.calls[0]!.request.agentName, '乙')
+})
+
+test('总结时记下事实和决定；成员的话不能算决定；用户确认过的不会被取代', async () => {
+  send(a, '周五发布')
+  await provider.calls[0]!.resolve('好')
+  const first = await reflect(a)
+  await first.resolve(JSON.stringify({ learned: [], notes: [
+    { kind: 'decision', text: '周五发布', source: 's1', replaces: null }, { kind: 'decision', text: '成员自己定的', source: 's2', replaces: null },
+    { kind: 'fact', text: '来源不存在', source: 's9', replaces: null },
+  ] }))
+  const [note] = store.threadDetail(a.id).notes
+  assert.deepEqual(store.threadDetail(a.id).notes.map((item) => [item.kind, item.text]), [['decision', '周五发布']])
+
+  send(a, '改成周六')
+  await provider.calls[1]!.resolve('好')
+  await (await reflect(a)).resolve(JSON.stringify({ learned: [], notes: [{ kind: 'decision', text: '周六发布', source: 's3', replaces: 'n1' }] }))
+  const now = store.threadDetail(a.id).notes
+  assert.deepEqual(now.map((item) => item.text), ['周六发布'])
+  assert.notEqual(now[0]!.id, note!.id)
+
+  store.confirmNote(now[0]!.id)
+  send(a, '再改成周日')
+  // 用户确认过的，每位成员每次都看得到。
+  assert.deepEqual(provider.calls[2]!.request.confirmed, ['周六发布'])
+  await provider.calls[2]!.resolve('好')
+  await (await reflect(a)).resolve(JSON.stringify({ learned: [], notes: [{ kind: 'decision', text: '周日发布', source: 's5', replaces: 'n1' }] }))
+  assert.deepEqual(store.threadDetail(a.id).notes.map((item) => item.text), ['周六发布', '周日发布'])
+  store.deleteNote(now[0]!.id)
+  assert.equal(stored('周六发布'), false)
+})
+
+test('久睡的成员醒来只看要点和最近几条；没记成要点的内容仍给原文；一直在的成员照旧', async () => {
+  const yi = store.invite(a.id, { name: '乙' })
+  const long = '长'.repeat(1500)
+  for (let index = 0; index < 4; index++) {
+    send(a, `第${index}段${long}`)
+    await provider.calls.at(-1)!.resolve(`答${index}`)
+  }
+  const wake = () => { send(a, '乙来说', { agent: yi }); return provider.calls.at(-1)!.request }
+  assert.equal(wake().catchup, null)
+  await provider.calls.at(-1)!.reject()
+  await (await reflect(a)).resolve(JSON.stringify({ learned: [], notes: [{ kind: 'fact', text: '要点一', source: 's1', replaces: null }] }))
+  const { catchup, history } = wake()
+  assert.deepEqual(catchup?.notes, ['事实：要点一'])
+  assert.ok(catchup!.missed > 0 && catchup!.missed + history.length === store.threadDetail(a.id).messages.length - 1)
+  send(a, '甲来说')
+  assert.equal(provider.calls.at(-1)!.request.catchup, null)
 })

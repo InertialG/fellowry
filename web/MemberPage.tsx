@@ -6,7 +6,7 @@ import { PageHeader } from './components/PageHeader.tsx'
 import { Avatar, Badge, Button, cn, Field, inputStyle, when } from './components/ui.tsx'
 import { DeleteMember, ExperienceEditor, ExperienceList, inUse } from './experiences.tsx'
 import { useServer } from './live.ts'
-import { ROLES } from './roles.ts'
+import { ROLES } from '../core/roles.ts'
 
 const ignore = () => {}
 

@@ -62,6 +62,14 @@ export function createApp(store: Store, engine: Engine, live: Live, staticDir: s
         title: body.text('title', 100), background: body.optionalText('background', 20_000),
         members: body.has('members') ? body.objects('members').map(memberFields) : [],
       })],
+    ['POST', /^\/api\/demo$/, () => store.createDemo()],
+    ['POST', /^\/api\/threads\/([^/]+)\/notes$/, ([id], body) => store.addNote(id!, body.text('text', 500))],
+    ['POST', /^\/api\/notes\/([^/]+)\/confirm$/, ([id]) => store.confirmNote(id!)],
+    ['DELETE', /^\/api\/notes\/([^/]+)$/, ([id]) => {
+      store.deleteNote(id!)
+      return {}
+    }],
+    ['POST', /^\/api\/threads\/([^/]+)\/sealed$/, ([id], body) => store.setSealed(id!, body.boolean('sealed'))],
     ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
     ['PATCH', /^\/api\/threads\/([^/]+)$/, ([id], body) => (body.has('title')
       ? store.renameThread(id!, body.text('title', 100))
