@@ -144,7 +144,11 @@ export class Store {
     if (!known) throw new AppError(409, 'disclosure_changed', '说明已更新，请重新确认')
     this.#run('INSERT OR IGNORE INTO provider_consents (provider, disclosure, at) VALUES (?, ?, ?)', provider, disclosure, Date.now())
   }
-  #requireConsent(models: readonly ModelProfile[]): void {
+  /** 可以把这位成员的记忆发给 TA 现在用的模型吗。 */
+  consented(agent: Agent): boolean {
+    try { this.requireConsent([this.modelOf(agent)]); return true } catch { return false }
+  }
+  requireConsent(models: readonly ModelProfile[]): void {
     for (const { provider, disclosure } of models) {
       if (disclosure && !this.#get('SELECT 1 FROM provider_consents WHERE provider = ? AND disclosure = ?', provider, disclosure.version)) {
         throw new AppError(409, 'consent_required', `首次使用 ${provider} 前请先确认`, { provider, disclosure })
@@ -323,7 +327,7 @@ export class Store {
       const members = this.members(roomId)
       if (members.length === 0) throw new AppError(409, 'no_members', '先邀请一位成员')
       if (targetId !== undefined && !members.some((item) => item.id === targetId)) throw new AppError(409, 'not_a_member', '这位成员不在讨论里')
-      this.#requireConsent([...members.map((item) => this.modelOf(item)), ...(this.decider && members.length > 1 && targetId === undefined ? [this.decider] : [])])
+      this.requireConsent([...members.map((item) => this.modelOf(item)), ...(this.decider && members.length > 1 && targetId === undefined ? [this.decider] : [])])
       if (wide && targetId === undefined && members.length > 1) throw new AppError(409, 'target_required', '先选一位成员，再请 TA 多想几种')
       this.#run(`UPDATE rounds SET status = 'stopped', reason = 'superseded' WHERE room_id = ? AND status = 'active'`, roomId)
       // 讨论往前走了，没挑的几支不能再直接发出来，内容仍然看得到。
@@ -449,8 +453,11 @@ export class Store {
   /** 写好了一支，先不发，等用户挑。 */
   offer(forkId: string, reading: Reading, draft: string, usage: Usage | null): void {
     this.#tx(() => {
+      // 写完之前用户已经挑了别的，或讨论已经往前走了，只留下内容。
+      const { roundId } = this.fork(forkId) ?? {}
+      const settled = !roundId || this.round(roundId).status !== 'active' || !!this.#get(`SELECT 1 FROM forks WHERE round_id = ? AND status = 'merged'`, roundId)
       this.#run('UPDATE forks SET draft = ?, reading = ? WHERE id = ?', draft, JSON.stringify(reading), forkId)
-      this.#endFork(forkId, 'offered', usage)
+      this.#endFork(forkId, settled ? 'dropped' : 'offered', usage)
     })
   }
   /** 用户挑中一支：并回主干并发出来，其余的丢掉。 */

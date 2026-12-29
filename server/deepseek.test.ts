@@ -138,6 +138,26 @@ test('确认前不发送任何内容；确认后得到回答，失败后可重�
   assert.equal((await say()).status, 200)
 })
 
+test('用模拟模型攒下的记忆，换成真实模型后也要先确认才能发去整理', async (t) => {
+  const deepseek = await fake(t, () => ({ body: answer('笔记') }))
+  const server = await start(t, tempDb(t), { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url })
+  const { send, detail, finished } = await setUp(server)
+  const change = async (modelId: string) => {
+    const [{ id, version }] = (await detail()).members
+    await server.api('PATCH', `/api/agents/${id}`, { expectedVersion: version, modelId })
+    return id
+  }
+  await change('sim-brief')
+  await send()
+  await finished()
+  const id = await change('deepseek-flash')
+  const fold = () => server.api('POST', `/api/agents/${id}/fold`, {})
+  const refused = (await fold()).body
+  assert.deepEqual([refused.error, deepseek.calls.length], ['consent_required', 0])
+  await server.api('POST', '/api/consents', { provider: refused.provider, disclosure: refused.disclosure.version })
+  assert.equal((await fold()).status, 200)
+})
+
 test('停止后断开与供应商的连接，不发布回答', async (t) => {
   const deepseek = await fake(t, () => null)
   const server = await start(t, tempDb(t), { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url })

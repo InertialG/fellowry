@@ -253,3 +253,43 @@ test('示例只建一次，用自己的成员，删除后不留痕迹', () => {
   store.deleteDemo()
   assert.deepEqual([store.agents().map((item) => item.name), store.rooms().map((item) => item.id)], [['甲'], [mine.id]])
 })
+
+test('举手之后被移出讨论的成员不再发言，这一轮照常结束', async () => {
+  await teach('乙')
+  const room = open('讨论', '甲', '乙')
+  answer = (call) => {
+    if (call.kind === 'judge') return raise('想法')
+    if (call.kind === 'speak') store.leave(room.id, idOf('乙'))
+    return undefined
+  }
+  await say(room, '问题')
+  assert.deepEqual([said(room).length, store.detail(room.id).rounds[0]!.status], [2, 'done'])
+})
+
+test('连续两次插话，每次说到一半的都排在新的话前面', async () => {
+  const room = open('讨论', '甲')
+  answer = (call, onText) => {
+    if (call.kind !== 'speak' || lastOf(call).includes('第三句')) return undefined
+    onText?.(lastOf(call).includes('第二句') ? '二说到一半' : '一说到一半')
+    return gate().promise
+  }
+  begin(room, '第一句'); await pause(1)
+  begin(room, '第二句'); await pause(5)
+  begin(room, '第三句')
+  await engine.idle()
+  assert.deepEqual(store.posts(room.id).map((item) => item.text), ['第一句', '一说到一半', '第二句', '二说到一半', '第三句', '甲的回答'])
+})
+
+test('先写好的一支被挑中后，还没写完的几支不能再挑', async () => {
+  const room = open('起名', '甲')
+  const gates = [gate(), gate(), gate()]
+  let index = 0
+  answer = (call) => (call.kind === 'speak' ? gates[index++]!.promise : undefined)
+  begin(room, '起个名字', '甲', true)
+  gates[0]!.resolve('想法一'); await pause(5)
+  store.choose(forks(room, '甲').find((item) => item.status === 'offered')!.id)
+  gates[1]!.resolve('想法二'); gates[2]!.resolve('想法三')
+  await engine.idle()
+  assert.deepEqual(forks(room, '甲').map((item) => item.status).toSorted(), ['dropped', 'dropped', 'merged'])
+  assert.equal(said(room).length, 2)
+})

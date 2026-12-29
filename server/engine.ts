@@ -112,11 +112,13 @@ export class Engine {
       for (;;) {
         if (signal.aborted) return
         const present = store.members(roomId).map((item) => item.id)
+        if (present.length === 0) break
         const step = next({
           mode: round.targetId === null ? 'auto' : 'answer', target: round.targetId ?? undefined,
           // 刚说完的那位不紧接着再说。
           candidates: present.filter((id) => id !== previous), replies, decisions, last,
-          hands: hands.map((item) => item.agentId), thinking: [...thinking.keys()],
+          // 举手之后被移出的不再请。
+          hands: hands.map((item) => item.agentId).filter((id) => present.includes(id)), thinking: [...thinking.keys()],
         })
         if (step.do === 'wait') {
           if (step.reason === 'asked_user' && asking) store.hostPost(roomId, asking)
@@ -217,7 +219,8 @@ export class Engine {
     const sourceRoomId = handId === undefined ? null : store.fork(handId)?.sourceRoomId ?? null
     /** 只保留用户已经看到的部分。讨论或成员已不在时不会写入。 */
     const keep = (usage: Usage | null) => shown > 0 && store.merge(forkId, round.id, agent.id, reading, draft.text.trim(), usage, { cut: true, sourceRoomId })
-    this.#flush.set(round.roomId, () => { this.#drafts.delete(forkId); if (keep(null)) flushed = true })
+    const flush = () => { this.#drafts.delete(forkId); if (keep(null)) flushed = true }
+    this.#flush.set(round.roomId, flush)
     const result = await this.#call(store.modelOf(agent).model, { kind: 'speak', messages }, signal, (delta) => {
       if (signal.aborted) return
       draft.text += delta
@@ -227,7 +230,8 @@ export class Engine {
       shown = draft.text.length
     })
     this.#drafts.delete(forkId)
-    this.#flush.delete(round.roomId)
+    // 被打断时，接替的那一轮可能已经登记了自己的。
+    if (this.#flush.get(round.roomId) === flush) this.#flush.delete(round.roomId)
     if (flushed) return true
     if ('error' in result) {
       if (keep(result.usage)) return result
@@ -248,6 +252,8 @@ export class Engine {
   }
 
   async #decide(round: Round, candidates: readonly Agent[], replies: number, first: boolean, signal: AbortSignal) {
+    // 中途有人被移出，只剩刚说完的那位。
+    if (candidates.length === 0) return undefined
     const store = this.#store
     const room = store.room(round.roomId)
     const posts = store.posts(round.roomId)
@@ -290,7 +296,8 @@ export class Engine {
     if (!agent) return false
     const trunk = store.trunk(agentId)
     const count = foldable(trunk, force)
-    if (count === 0 || (trunk.length === 1 && trunk[0]!.kind === 'note')) return false
+    // 换过模型后可能还没确认过新的供应商，自动整理就先不做。
+    if (!store.consented(agent) || count === 0 || (trunk.length === 1 && trunk[0]!.kind === 'note')) return false
     this.#folding.add(agentId)
     const input = askOf({ do: 'fold' })
     const forkId = store.startFork({ agentId, kind: 'fold' })

@@ -47,7 +47,9 @@ export function createApp(store: Store, engine: Engine, live: Live, staticDir: s
     ['DELETE', /^\/api\/agents\/([^/]+)$/, ([id]) => done(store.deleteAgent(id!))],
     ['GET', /^\/api\/agents\/([^/]+)\/tree$/, ([id]) => store.tree(id!)],
     ['POST', /^\/api\/agents\/([^/]+)\/fold$/, ([id]) => {
-      if (store.trunk(store.agent(id!).id).length === 0) throw new AppError(409, 'nothing_to_fold', '还没有可以整理的记忆')
+      const agent = store.agent(id!)
+      if (store.trunk(agent.id).length === 0) throw new AppError(409, 'nothing_to_fold', '还没有可以整理的记忆')
+      store.requireConsent([store.modelOf(agent)])
       void engine.fold(id!, true).catch(() => {})
       return {}
     }],
