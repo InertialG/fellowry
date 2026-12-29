@@ -167,8 +167,10 @@ test('断线时内容没有送达，恢复后再发不会重复提问', async ()
 
 test('推送连接被拒绝后会重新建立，恢复逐字显示', async () => {
   await page.route('**/api/events', (route) => route.fulfill({ status: 502, body: '' }), { times: 1 })
+  // 等到被接受的那一次，而不是最初被拒绝的请求。
+  const accepted = page.waitForResponse((response) => response.url().endsWith('/api/events') && response.status() === 200, { timeout: 10_000 })
   await page.reload()
-  await page.waitForRequest('**/api/events', { timeout: 8000 })
+  await accepted
   await begin('[延迟 2] 问题', ['青川'])
   await page.locator('.streaming', { hasText: '模拟' }).waitFor()
 })
