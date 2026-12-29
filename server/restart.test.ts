@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict'
+import { symlinkSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { test } from 'node:test'
+import { start, tempDb } from './test-server.ts'
+
+test('进程被强制结束后重启：已发布内容还在，两处未完成的都标为中断，可手动重发', async (t) => {
+  const db = tempDb(t)
+  let server = await start(t, db)
+  const threads = []
+  let agent: any
+  for (const title of ['讨论A', '讨论B']) {
+    const thread = (await server.api('POST', '/api/threads', { title, background: `${title}的背景` })).body
+    agent = (await server.api('POST', `/api/threads/${thread.id}/members`, agent ? { agentId: agent.id } : {})).body
+    threads.push(thread.id)
+  }
+  const ask = async (id: string, input: object) => {
+    const { turnVersion, messages } = (await server.api('GET', `/api/threads/${id}`)).body
+    return server.api('POST', `/api/threads/${id}/turns`, {
+      operationId: crypto.randomUUID(), expectedVersion: turnVersion, expectedLastSeq: messages.length,
+      targets: [{ agentId: agent.id, configVersion: agent.configVersion }], ...input,
+    })
+  }
+  const finished = async (turnId: string) => {
+    for (;;) {
+      const { body } = await server.api('GET', `/api/turns/${turnId}`)
+      if (body.status !== 'active') return body.status
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+  assert.equal(await finished((await ask(threads[0], { text: '[延迟 0] 先答完一条' })).body.id), 'done')
+  for (const id of threads) assert.equal((await ask(id, { text: '[延迟 60] 等很久' })).body.status, 'active')
+
+  await server.kill()
+  server = await start(t, db)
+
+  const [detailA, detailB] = await Promise.all(threads.map(async (id) => (await server.api('GET', `/api/threads/${id}`)).body))
+  assert.equal(detailA.background, '讨论A的背景')
+  assert.equal(detailA.messages.length, 3)
+  assert.equal(detailB.members[0].id, agent.id)
+  for (const detail of [detailA, detailB]) {
+    assert.deepEqual([detail.latestTurn.status, detail.latestTurn.reason], ['interrupted', 'server_restarted'])
+  }
+  const retry = await ask(threads[1], { retryOf: detailB.latestTurn.id })
+  assert.equal(retry.body.status, 'active')
+  assert.equal((await server.api('GET', `/api/threads/${threads[1]}`)).body.messages.length, 1)
+})
+
+test('接口拒绝非本机 Host、非 JSON 写入和不合格字段', async (t) => {
+  const server = await start(t, tempDb(t))
+  // fetch 不允许改 Host，这里直接用 http 请求。
+  const response = await new Promise<number | undefined>((resolve, reject) => {
+    httpRequest(`${server.url}/api/state`, { headers: { host: 'evil.example' } }, (res) => {
+      res.resume()
+      resolve(res.statusCode)
+    }).on('error', reject).end()
+  })
+  assert.equal(response, 403)
+  assert.equal((await fetch(`${server.url}/api/threads`, { method: 'POST', body: '{"title":"x"}' })).status, 415)
+  assert.equal((await server.api('POST', '/api/threads', { title: ' ' })).body.field, 'title')
+  assert.equal((await server.api('GET', '/api/threads/none')).status, 404)
+})
+
+test('同一数据库不能同时启动第二个进程，换端口或换路径都不行，且不影响正在进行的回答', async (t) => {
+  const db = tempDb(t)
+  const first = await start(t, db)
+  const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
+  const agent = (await first.api('POST', `/api/threads/${thread.id}/members`, {})).body
+  const turn = (await first.api('POST', `/api/threads/${thread.id}/turns`, {
+    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题',
+    targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
+  })).body
+  assert.equal(turn.status, 'active')
+
+  symlinkSync(db, `${db}.link`)
+  // PORT=0 让系统分配端口，两个进程的端口必然不同。
+  for (const path of [db, `${db}.link`]) await assert.rejects(start(t, path), /正被另一个 Fellowry 进程使用/)
+  assert.equal((await first.api('GET', `/api/turns/${turn.id}`)).body.status, 'active')
+
+  await first.kill()
+  const second = await start(t, db)
+  assert.equal((await second.api('GET', `/api/turns/${turn.id}`)).body.status, 'interrupted')
+})
