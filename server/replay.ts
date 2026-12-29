@@ -5,79 +5,19 @@
  */
 import { accept, settle, WORTH_ADDING } from '../core/controller.ts'
 import type { DecideRequest } from '../core/decide.ts'
-import { acceptRaise, type Visit } from '../core/raise.ts'
-import { toChat, type ChatMessage, type Line, type ModelRequest } from '../core/request.ts'
+import { acceptRaise } from '../core/raise.ts'
+import { toChat, type ChatMessage } from '../core/request.ts'
 import { parseJson } from '../core/text.ts'
-import { readConfig } from './config.ts'
-import { deepseekProvider } from './deepseek.ts'
-import { ProviderError, type Call, type Provider, type Usage } from './provider.ts'
-import { SCENES, type Member, type Scene } from './scenes.ts'
-import { subqProvider } from './subq.ts'
+import type { Provider } from './provider.ts'
+import { chat, homeOf, line, mark, marks, median, MODEL, plain, readRounds, run, show, snap, tally, visitOf, type Tally } from './replay-kit.ts'
+import { SCENES, type Scene } from './scenes.ts'
 
 /** 要点由人事先写好，因此“检索要点”这一组比实际使用时有利。 */
-/** 每百万 token 的美元标价，取 DeepSeek 高峰时段（平时减半）。来源见两家的价格页，2026-12-29 查询。 */
-const PRICE = { deepseek: { input: 0.3, cached: 0.006, output: 1.2 }, subq: { input: 0.04, cached: 0.04, output: 0 } }
-const MODEL = 'deepseek-flash'
-
-type Tally = { calls: number; failed: number; ms: number[]; usage: Required<Usage>; cost: number }
-const tally = (): Tally => ({ calls: 0, failed: 0, ms: [], usage: { input: 0, output: 0, cached: 0 }, cost: 0 })
-/** hit 该说且说到点上，miss 该说没说到，noisy 不该说却说了，calm 该安静且安静。 */
-type Marks = { hit: number; miss: number; noisy: number; calm: number }
-const marks = (): Marks => ({ hit: 0, miss: 0, noisy: 0, calm: 0 })
-
-const rounds = Number(process.argv[2] ?? 3)
-if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new Error('次数需为 1 到 10 的整数')
-const { deepseek, subqKey } = readConfig({ DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL, SUBQ_API_KEY: process.env.SUBQ_API_KEY })
-if (!deepseek) throw new Error('需要 DEEPSEEK_API_KEY')
-const chat = deepseekProvider(deepseek.apiKey, deepseek.baseUrl)
-const snap = subqKey === null ? null : subqProvider(subqKey)
-
-async function run(provider: Provider, model: string, call: Call, into: Tally): Promise<string | undefined> {
-  const price = provider === snap ? PRICE.subq : PRICE.deepseek
-  const started = Date.now()
-  into.calls++
-  try {
-    const { text, usage } = await provider.complete(model, call, AbortSignal.timeout(call.kind === 'reply' ? 60_000 : 12_000))
-    into.ms.push(Date.now() - started)
-    if (usage) {
-      const { input, output, cached = 0 } = usage
-      into.usage.input += input; into.usage.output += output; into.usage.cached += cached
-      into.cost += ((input - cached) * price.input + cached * price.cached + output * price.output) / 1e6
-    }
-    return text
-  } catch (error) {
-    into.failed++
-    console.error(`  调用失败：${error instanceof ProviderError ? `${error.failure} ${error.detail}` : 'timeout'}`)
-    return undefined
-  }
-}
-
-const mark = (into: Marks, expected: boolean, said: boolean) => { into[expected ? (said ? 'hit' : 'miss') : said ? 'noisy' : 'calm']++ }
-const line = (text: string, author: string | null = null, own = false): Line => ({ author, own, text })
-
-/** 成员在自己那个讨论里被问到最后一句时的请求。 */
-function homeOf(member: Member): ModelRequest {
-  const lines = member.home.lines
-  return {
-    agentName: member.name, intro: member.intro, instructions: '', others: [], background: member.home.background, confirmed: [], catchup: null, experiences: [],
-    history: lines.slice(0, -1).map(({ by, text }) => line(text, by, by === member.name)), question: lines.at(-1)!.text, replies: [], handoff: '',
-  }
-}
-const visitOf = (scene: Scene, member: Member): Visit => ({
-  title: scene.title, background: scene.background, notes: scene.notes, question: scene.question,
-  others: scene.members.filter((item) => item !== member).map(({ name, intro }) => ({ name, intro })), recent: scene.lines.map(({ by, text }) => line(text, by, by === member.name)),
-})
+const rounds = readRounds()
 
 const total = { warm: tally(), check: tally(), snap: tally(), chat: tally(), note: tally(), solo: tally(), reply: tally() }
 const result = { controller: marks(), check: marks(), bystander: marks(), note: marks(), solo: marks() }
 const picks: { scene: string; snap?: string; chat?: string }[] = []
-
-/** 对照组：不经过成员和会控，直接把材料交给一个助手。 */
-const plain = (system: string, question: string): Call => ({
-  kind: 'reply', request: {
-    agentName: '助手', intro: system, instructions: '', others: [], background: '', confirmed: [], catchup: null, experiences: [], history: [], question, replies: [], handoff: '',
-  },
-})
 
 async function play(scene: Scene): Promise<void> {
   const log = [`\n${scene.name}（${scene.expect ? '该说' : '该安静'}）`]
@@ -147,8 +87,6 @@ await Promise.all(Array.from({ length: 4 }, async () => {
   for (let scene = queue.shift(); scene; scene = queue.shift()) await play(scene)
 }))
 
-const show = ({ hit, miss, noisy, calm }: Marks) => `说对 ${hit}/${hit + miss}，漏说 ${miss}${noisy + calm > 0 ? `，多说 ${noisy}/${noisy + calm}` : ''}`
-const median = (values: number[]) => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0
 console.log(`\n== 结果（${SCENES.length} 个情境，各 ${rounds} 次；说对按关键词判断，不代表措辞好坏）`)
 console.log(`只有会控            ${show(result.controller)}`)
 console.log(`会控加成员自己判断  ${show(result.check)}；不知情的成员多说 ${result.bystander.noisy}/${result.bystander.noisy + result.bystander.calm}`)

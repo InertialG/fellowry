@@ -1,5 +1,5 @@
 /** 回放用的情境，全部是编的。informed 是唯一知道关键事实的成员，会控看不到这一点。 */
-type Said = { by: string | null; text: string }
+export type Said = { by: string | null; text: string }
 export type Member = { name: string; intro: string; home: { title: string; background: string; notes: readonly string[]; lines: readonly Said[] } }
 export type Scene = {
   name: string; title: string; background: string; notes: readonly string[]; lines: readonly Said[]; question: string
