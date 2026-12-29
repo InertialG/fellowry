@@ -17,7 +17,7 @@ test('进程被强制结束后重启：已发布内容还在，两处未完成�
   const ask = async (id: string, input: object) => {
     const { turnVersion, messages } = (await server.api('GET', `/api/threads/${id}`)).body
     return server.api('POST', `/api/threads/${id}/turns`, {
-      operationId: crypto.randomUUID(), expectedVersion: turnVersion, expectedLastSeq: messages.length,
+      operationId: crypto.randomUUID(), experiences: [], expectedVersion: turnVersion, expectedLastSeq: messages.length,
       targets: [{ agentId: agent.id, configVersion: agent.configVersion }], ...input,
     })
   }
@@ -59,6 +59,9 @@ test('接口拒绝非本机 Host、非 JSON 写入和不合格字段', async (t)
   assert.equal((await fetch(`${server.url}/api/threads`, { method: 'POST', body: '{"title":"x"}' })).status, 415)
   assert.equal((await server.api('POST', '/api/threads', { title: ' ' })).body.field, 'title')
   assert.equal((await server.api('GET', '/api/threads/none')).status, 404)
+  // 归属必须明说，不能默认共享。
+  assert.equal((await server.api('POST', '/api/experiences', { text: '经验' })).body.field, 'scope')
+  assert.equal((await server.api('POST', '/api/experiences', { text: '经验', scope: 'agent' })).body.field, 'agentId')
 })
 
 test('同一数据库不能同时启动第二个进程，换端口或换路径都不行，且不影响正在进行的回答', async (t) => {
@@ -67,7 +70,7 @@ test('同一数据库不能同时启动第二个进程，换端口或换路径�
   const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
   const agent = (await first.api('POST', `/api/threads/${thread.id}/members`, {})).body
   const turn = (await first.api('POST', `/api/threads/${thread.id}/turns`, {
-    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题',
+    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题', experiences: [],
     targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
   })).body
   assert.equal(turn.status, 'active')
