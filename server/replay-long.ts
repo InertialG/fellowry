@@ -9,10 +9,10 @@
  * - 其他情况：没有分出胜负。
  * 检索原文用同样的标准和成员比，它若不输，也说明不必让成员各自判断。
  */
-import { accept, settle } from '../core/controller.ts'
+import { accept, MAX_REPLIES, next, settle, type Turn as Progress } from '../core/controller.ts'
 import type { DecideRequest } from '../core/decide.ts'
-import { acceptRaise } from '../core/raise.ts'
-import { toChat, type ChatMessage, type Line } from '../core/request.ts'
+import { acceptRaise, type CheckRequest } from '../core/raise.ts'
+import { toChat, type ChatMessage } from '../core/request.ts'
 import { grams, overlap } from '../core/select.ts'
 import { estimateTokens, parseJson } from '../core/text.ts'
 import { chat, homeOf, line, mark, marks, median, MODEL, plain, readRounds, run, show, snap, tally, visitOf, type Tally } from './replay-kit.ts'
@@ -21,6 +21,8 @@ import type { Said } from './scenes.ts'
 
 /** 每个讨论写到多长为止。产品里成员最多带 16000，留出余量，保证开头的事实还在。 */
 const TARGET = 13_000
+/** 历史长度就是这次要比较的变量，不够长就不必往下跑。 */
+const SHORTEST = 9000
 const RETRIEVED = 3000
 const rounds = readRounds()
 if (!snap) throw new Error('需要 SUBQ_API_KEY')
@@ -48,11 +50,10 @@ const homes = new Map<string, readonly Said[]>()
 const parts = everyone.flatMap((member) => member.topics.flatMap((topic) => [`${topic}，先谈做法`, `${topic}，再谈遇到的具体问题和取舍`]).map((topic, index) => ({ member, topic, index })))
 const talks = new Map<string, Said[]>()
 await each(parts, 12, async ({ member, topic, index }) => {
-  const text = await run(chat, MODEL, plain(
+  for (let attempt = 0; attempt < 3 && sizeOf(talks.get(`${member.name}${index}`) ?? []) < 1000; attempt++) talks.set(`${member.name}${index}`, parseTalk(await run(chat, MODEL, plain(
     '你编写逼真的工作聊天记录，用来测试软件。只输出记录，每条一行，格式是“名字：内容”，一条之内不换行。',
     `讨论「${member.home.title}」。只有两个人：用户，以及${member.name}（${member.intro}）。话题：${topic}。写 24 条，两人轮流，由用户先说。用户每条 10 到 40 字，${member.name}每条 100 到 160 字，` +
-    `内容具体，有数字、日期、名称和明确的结论，前后不矛盾。不要提到：${member.keep}。不要寒暄。`), written)
-  talks.set(`${member.name}${index}`, parseTalk(text ?? '', member.name))
+    `内容具体，有数字、日期、名称和明确的结论，前后不矛盾。不要提到：${member.keep}。不要寒暄。`), written) ?? '', member.name))
 })
 for (const member of everyone) {
   const lines: Said[] = [...member.home.lines]
@@ -64,6 +65,8 @@ for (const member of everyone) {
   homes.set(member.name, [...lines, ...member.later])
   console.error(`\n#### ${member.home.title}（${member.name}，约 ${sizeOf(homes.get(member.name)!)} token）\n${homes.get(member.name)!.map((item) => `${item.by ?? '用户'}：${item.text}`).join('\n')}`)
 }
+const tooShort = everyone.filter((member) => sizeOf(homes.get(member.name)!) < SHORTEST).map((member) => member.home.title)
+if (tooShort.length > 0) throw new Error(`材料不够长，没有开始比较：${tooShort.join('、')}`)
 const shortened = (member: LongMember): LongMember => ({ ...member, home: { ...member.home, lines: [...member.home.lines, ...member.later] } })
 const lengthened = (member: LongMember): LongMember => ({ ...member, home: { ...member.home, lines: homes.get(member.name)! } })
 
@@ -81,6 +84,7 @@ const cell = (way: Way, level: Level) => {
 }
 const warming = tally()
 const controller = marks()
+const controlling = tally()
 type Scene = (typeof LONG_SCENES)[number]
 const record = (into: ReturnType<typeof cell>, scene: Scene, said: boolean, text: string, failed: boolean) => {
   // 请求失败的那次不算对也不算错，各组一样处理。
@@ -89,53 +93,83 @@ const record = (into: ReturnType<typeof cell>, scene: Scene, said: boolean, text
   into.texts.set(scene.name, [...into.texts.get(scene.name) ?? [], text.replaceAll('\n', ' ')])
 }
 
+type Hand = { member: LongMember; branch: CheckRequest; point: string }
+type Spoken = { member: LongMember; how: string; text: string }
+
+/** 按应用的调度策略走完一轮：打分、发言、再打分，直到该停。请求失败就到此为止，由 failed 说明停在哪一步。 */
+async function converse(scene: Scene, thinking: Promise<Hand[]>, cost: Tally): Promise<{ said: Spoken[]; failed: string }> {
+  const ids = scene.members.map((_, index) => `m${index + 1}`)
+  const memberOf = (id: string) => scene.members[ids.indexOf(id)]!
+  const said: Spoken[] = []
+  let decisions = 0
+  let hands: Hand[] | undefined
+  let last: Progress['last'] = { kind: 'start' }
+  for (;;) {
+    // 刚说完的那位不能紧接着再说。
+    const candidates = ids.filter((id) => memberOf(id) !== said.at(-1)?.member)
+    const step = next({
+      mode: 'auto', candidates, replies: said.length, decisions, last,
+      hands: (hands ?? []).filter((item) => !said.some(({ member, how }) => member === item.member && how !== '被选中')).map((item) => ids[scene.members.indexOf(item.member)]!),
+    })
+    const lines = (own?: LongMember) => said.map((item) => line(item.text, item.member.name, item.member === own))
+    if (step.do === 'decide') {
+      decisions++
+      const offered = candidates.map(memberOf)
+      const request: DecideRequest = {
+        candidates: offered.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })), background: scene.background, notes: scene.notes,
+        history: scene.lines.map(({ by, text }) => line(text, by)), question: scene.question, replies: lines(), remaining: MAX_REPLIES - said.length,
+      }
+      // 第一次打分和成员的判断同时进行。
+      const [text, raised] = await Promise.all([run(decider, 'subq-snap-latest', { kind: 'decide', request }, cost), hands ?? thinking])
+      hands = raised
+      if (text === undefined) return { said, failed: '会控' }
+      const verdict = accept(parseJson(text), request.candidates.map((item) => item.id))
+      if (!verdict) return { said, failed: '会控的格式' }
+      const action = settle(verdict, said.length)
+      last = { kind: 'decision', action: action.action === 'agent' ? { ...action, id: candidates[Number(action.id.slice(1)) - 1]! } : action }
+    } else if (step.do === 'reply') {
+      const member = memberOf(step.agentId)
+      const hand = hands?.find((item) => item.member === member && !said.some((one) => one.member === member && one.how !== '被选中'))
+      const picked = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === step.agentId
+      const text = await run(chat, MODEL, hand ? { kind: 'speak', request: { ...hand.branch, point: hand.point, since: lines(member) } } : {
+        kind: 'reply', request: {
+          agentName: member.name, intro: member.intro, instructions: '', others: visitOf(scene, member).others, background: scene.background, confirmed: [], catchup: null, experiences: [],
+          history: visitOf(scene, member).recent, question: scene.question, replies: lines(member), handoff: picked && last.kind === 'decision' ? last.action.text : '',
+        },
+      }, cost)
+      if (text === undefined) return { said, failed: member.name }
+      said.push({ member, how: hand ? (picked ? '被选中，也举了手' : '举手') : '被选中', text })
+      last = { kind: 'reply' }
+    } else return { said, failed: '' }
+  }
+}
+const transcript = ({ said, failed }: Awaited<ReturnType<typeof converse>>) =>
+  `${said.map(({ member, how, text }) => `${member.name}（${how}）：${text}`).join(' ／ ') || '（没有人说话）'}${failed ? `（请求失败：${failed}）` : ''}`
+
 /** 会控选人、成员同时判断、举手的人开口，费用全部算在内。 */
 async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMessage[]>): Promise<void> {
   const into = cell('check', level)
   const started = Date.now()
-  const request: DecideRequest = {
-    candidates: scene.members.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })), background: scene.background, notes: scene.notes,
-    history: scene.lines.map(({ by, text }) => line(text, by)), question: scene.question, replies: [], remaining: 3,
-  }
-  const [picked, raises] = await Promise.all([
-    run(decider, 'subq-snap-latest', { kind: 'decide', request }, into.cost),
-    Promise.all(scene.members.map(async (member) => {
-      const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
-      const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
-      return { member, branch, failed: text === undefined, raise: acceptRaise(parseJson(text ?? '')) }
-    })),
-  ])
-  const verdict = accept(parseJson(picked ?? ''), request.candidates.map((item) => item.id))
-  const action = verdict && settle(verdict, 0)
-  const chosen = action?.action === 'agent' ? scene.members[Number(action.id.slice(1)) - 1] : undefined
-  const hands = raises.flatMap(({ member, branch, raise }) => raise?.raise ? [{ member, branch, point: raise.point }] : [])
-  const speak = async ({ member, branch, point }: (typeof hands)[number], since: readonly Line[]) =>
-    ({ name: member.name, text: await run(chat, MODEL, { kind: 'speak', request: { ...branch, point, since } }, into.cost) })
-  const reply = (member: LongMember, cost: Tally) => run(chat, MODEL, {
-    kind: 'reply', request: {
-      agentName: member.name, intro: member.intro, instructions: '', others: visitOf(scene, member).others, background: scene.background, confirmed: [], catchup: null, experiences: [],
-      history: visitOf(scene, member).recent, question: scene.question, replies: [], handoff: '',
-    },
-  }, cost)
-
-  // 和应用一样：会控选中的人如果举了手，就接着自己的判断说一次，不再另外回答。
-  const own = hands.find((item) => item.member === chosen)
-  const first = chosen && (own ? await speak(own, []) : { name: chosen.name, text: await reply(chosen, into.cost) })
-  const since = first?.text === undefined ? [] : [line(first.text, first.name)]
-  const rest = await Promise.all(hands.filter((item) => item !== own).map((item) => speak(item, since)))
+  const lost: string[] = []
+  let raised = 0
+  const thinking = Promise.all(scene.members.map(async (member) => {
+    const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
+    const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
+    if (text === undefined) lost.push(member.name)
+    const raise = acceptRaise(parseJson(text ?? ''))
+    return raise?.raise ? [{ member, branch, point: raise.point, weight: raise.weight }] : []
+  })).then((items) => { const hands = items.flat().toSorted((a, b) => b.weight - a.weight); raised = hands.length; return hands })
+  const turn = await converse(scene, thinking, into.cost)
   into.ms.push(Date.now() - started)
-
-  // “只有会控”这一组不知道谁举了手，被选中的人总是普通地回答。
-  if (scene.expect && level === '短' && picked !== undefined) {
-    const plainly = chosen && (own ? await reply(chosen, warming) : first!.text)
-    if (!chosen || plainly !== undefined) mark(controller, true, plainly !== undefined && scene.fact.test(plainly))
-  }
-  const failed = picked === undefined || [...raises.filter((item) => item.failed), ...[first, ...rest].filter((item) => item && item.text === undefined)].length > 0
-  const quote = ({ name, text }: { name: string; text: string | undefined }, how: string) => `${name}（${how}）：${text ?? '（请求失败）'}`
-  const said = [...(first ? [quote(first, own ? '被选中，也举了手' : '被选中')] : []), ...rest.map((item) => quote(item, '举手'))]
   // 该说时看整套流程有没有说到；该安静时只看有没有人举手，回答用户不算多说。
-  record(into, scene, scene.expect ? said.some((text) => scene.fact.test(text)) : hands.length > 0,
-    `${said.join(' ／ ') || '（没有人说话）'}${picked === undefined ? '（会控请求失败）' : ''}${raises.some((item) => item.failed) ? '（有判断请求失败）' : ''}`, failed)
+  record(into, scene, scene.expect ? turn.said.some((item) => scene.fact.test(item.text)) : raised > 0,
+    `${transcript(turn)}${lost.length > 0 ? `（判断失败：${lost.join('、')}）` : ''}`, turn.failed !== '' || lost.length > 0)
+}
+
+/** 没有成员自己判断时，同一套流程能不能说到。 */
+async function controllerOnly(scene: Scene): Promise<void> {
+  const turn = await converse(scene, Promise.resolve([]), controlling)
+  if (turn.failed === '') mark(controller, true, turn.said.some((item) => scene.fact.test(item.text)))
 }
 
 const eyes = (scene: Scene) => ({ 标题: scene.title, 公告: scene.background, 发言: scene.lines, 用户刚说: scene.question })
@@ -178,6 +212,7 @@ for (const level of LEVELS) {
     for (let round = 0; round < rounds; round++) {
       await Promise.all([
         level === '长' ? undefined : withMembers(scene, level, bases),
+        level === '短' && scene.expect ? controllerOnly(scene) : undefined,
         alone('solo', scene, level, flat(scope(scene))),
         alone('find', scene, level, retrieve(scene, scope(scene))),
       ])
@@ -198,7 +233,7 @@ for (const level of LEVELS) for (const way of Object.keys(NAMES) as Way[]) {
     `中位 ${median(ms)} ms；输入 ${cost.usage.input}（缓存 ${Math.round((cost.usage.cached / Math.max(cost.usage.input, 1)) * 100)}%），输出 ${cost.usage.output}；请求失败 ${cost.failed}/${cost.calls}，因此不计分 ${invalid} 次`)
 }
 console.log(`写材料 $${written.cost.toFixed(4)}（失败 ${written.failed}/${written.calls}），预热 $${warming.cost.toFixed(4)}，` +
-  `合计 $${(written.cost + warming.cost + [...new Set(cells.values())].reduce((sum, item) => sum + item.cost.cost, 0)).toFixed(4)}`)
+  `合计 $${(written.cost + warming.cost + controlling.cost + [...new Set(cells.values())].reduce((sum, item) => sum + item.cost.cost, 0)).toFixed(4)}`)
 console.log('\n== 原文')
 for (const scene of LONG_SCENES) {
   console.log(`\n## ${scene.name}（${scene.expect ? '该说' : '该安静'}）用户刚说：${scene.question}`)

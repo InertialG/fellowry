@@ -54,7 +54,7 @@ export function homeOf(member: Member): ModelRequest {
     history: lines.slice(0, -1).map(({ by, text }) => line(text, by, by === member.name)), question: lines.at(-1)!.text, replies: [], handoff: '',
   }
 }
-export const visitOf = (scene: Scene, member: Member): Visit => ({
+export const visitOf = (scene: Omit<Scene, 'members'> & { members: readonly Member[] }, member: Member): Visit => ({
   title: scene.title, background: scene.background, notes: scene.notes, question: scene.question,
   others: scene.members.filter((item) => item !== member).map(({ name, intro }) => ({ name, intro })), recent: scene.lines.map(({ by, text }) => line(text, by, by === member.name)),
 })

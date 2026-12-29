@@ -5,7 +5,7 @@ import type { Member, Said, Scene } from './scenes.ts'
  * 每个讨论开头是关键事实，中间由模型写很多轮别的内容，later 接在最后。
  */
 export type LongMember = Member & { topics: readonly string[]; later: readonly Said[]; /** 中间不许提到或改动的事。 */ keep: string }
-type LongScene = Scene & { members: readonly LongMember[] }
+type LongScene = Omit<Scene, 'members'> & { members: readonly LongMember[] }
 
 const zhou: LongMember = {
   name: '林舟', intro: '后端工程师，负责订单和支付',
