@@ -53,7 +53,8 @@ test('从首页一步开始：多位成员依次接话，逐字显示，看得�
   await settled()
   assert.equal(await messages().count(), 3)
   assert.match(await messages().nth(1).innerText(), /青川[\s\S]*先回答这个问题/)
-  assert.match(await messages().nth(2).innerText(), /老周[\s\S]*我来补充/)
+  // 写完后，最后一小段还要片刻才显示完。
+  await messages().nth(2).filter({ hasText: /老周[\s\S]*我来补充/ }).waitFor()
   // 只 @ 一位时只由 TA 回答。
   await say('@老周 [延迟 0] 你怎么看')
   await messages().nth(4).waitFor()
