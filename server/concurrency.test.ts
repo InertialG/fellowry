@@ -846,6 +846,24 @@ test('会控正好选中还在判断的成员时，等 TA 想起来再开口', a
   assert.equal(provider.all.at(-1)!.call.kind, 'speak')
 })
 
+test('判断后又在依据的讨论里用新经验回答过，发言时一并核对，删掉就作废', async () => {
+  const turn = await twoThreads()
+  const item = share('判断后才有的经验', jia.id)
+  send(b, '再说说', { agent: jia })
+  await provider.calls.at(-1)!.resolve('再答一次')
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  await decide(pick('m1'))
+  const speak = provider.all.at(-1)!
+  assert.equal(speak.call.kind, 'speak')
+  assert.match(JSON.stringify(prompt(speak.call)), /判断后才有的经验/)
+  store.deleteExperience(item.id, item.version)
+  engine.sync()
+  assert.equal(speak.signal.aborted, true)
+  await speak.resolve('迟到的提醒')
+  assert.equal(stored('迟到的提醒'), false)
+  assert.equal(status(turn), 'superseded')
+})
+
 test('插话、停止、把依据设为不外传或删除后，举手作废，不留下内容', async () => {
   const turn = await twoThreads()
   store.stopTurn(turn.id)

@@ -899,7 +899,11 @@ export class Store {
 
   #speakCall(run: RunRow, checkId: string): Call {
     const check = this.#checkRow(checkId)!
-    const { refs: _, ...request } = this.#checkRequest(check)
+    const { refs, ...request } = this.#checkRequest(check)
+    // 判断之后，成员可能又在那个讨论里回答过，这时带上的经验会比判断时多，要一并核对。
+    const checked = JSON.parse(check.experiences) as StoredRef[]
+    const used = [...checked, ...refs.filter((ref) => !checked.some((item) => item.id === ref.id))]
+    this.#run('UPDATE runs SET experiences = ? WHERE id = ?', JSON.stringify(used), run.id)
     const since = this.#conversation(run).replies.map((item) => ({ ...lineOf(item), own: item.agentId === run.agentId }))
     return { kind: 'speak', request: { ...request, point: check.point, since } }
   }
