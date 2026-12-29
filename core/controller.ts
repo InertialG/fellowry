@@ -63,6 +63,8 @@ export function next(turn: Turn): Step {
     return action.action === 'agent' ? reply(action.id) : listen(action.action === 'user' ? 'asked_user' : 'stopped')
   }
   if (turn.last.kind === 'reply' && hand !== undefined) return reply(hand)
+  // 有人还在想，等一下：TA 可能知道别人不知道的事，应该排在补充的人前面。
+  if (turn.last.kind === 'reply' && thinking.length > 0) return { do: 'hold' }
   return turn.decisions >= MAX_DECISIONS ? listen('stopped') : { do: 'decide' }
 }
 

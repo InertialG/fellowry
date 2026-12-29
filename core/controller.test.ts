@@ -62,7 +62,8 @@ test('会控说可以结束时，举手的成员仍然能说；还有人没判�
   assert.deepEqual(next({ ...auto, last: stop }), { do: 'wait', reason: 'stopped' })
   // 刚有人说完，有人举手就直接轮到 TA，省一次打分。
   assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, hands: ['x', 'b'] }), { do: 'reply', agentId: 'b' })
-  assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, thinking: ['b'] }), { do: 'decide' })
+  // 还有人在想就等一下，不先请别人来补充。
+  assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, thinking: ['b'] }), { do: 'hold' })
 })
 
 test('会控选中的成员不用等 TA 判断完，直接开口', () => {
