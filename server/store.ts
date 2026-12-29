@@ -11,6 +11,7 @@ import { SIMULATED_MODELS, type Call, type ModelProfile, type ModelResult, type 
 export const HISTORY_BUDGET = 16_000
 const DECIDE_BUDGET = 6000
 const REFLECT_BUDGET = 12_000
+const NOT_REFLECTING = `NOT EXISTS (SELECT 1 FROM reflections WHERE thread_id = threads.id AND status = 'running')`
 /** 一次带入的经验合计上限。放不下时优先带与问题相关的。 */
 export const EXPERIENCE_BUDGET = 2000
 /** 讨论安静这么久，就当作告一段落。 */
@@ -95,8 +96,12 @@ type RunRow = {
 }
 type Material = {
   request: ReflectRequest; owners: Map<string, string | null>; sources: Map<string, string>; known: Map<string, ExperienceRef>
+  /** 实际送去总结的最后一条消息，以及后面是否还有没装下的。 */
+  upto: number; more: boolean
 }
 type Spoken = Message & { author: string | null; turnId: string | null }
+
+const isFeedback = (item: Spoken) => item.agentId === null && item.kind === 'chat'
 
 export class Store {
   readonly #db: DatabaseSync
@@ -703,13 +708,13 @@ export class Store {
 
   // ---- 总结经验 ----
 
-  /** 到时间该总结的讨论。 */
+  /** 到时间该总结的讨论。上一次总结还没结束的先等着，计划保留，结束后再开始。 */
   dueReflections(now = Date.now()): string[] {
-    return this.#all<{ id: string }>('SELECT id FROM threads WHERE reflect_at <= ? ORDER BY reflect_at', now).map((item) => item.id)
+    return this.#all<{ id: string }>(`SELECT id FROM threads WHERE reflect_at <= ? AND ${NOT_REFLECTING} ORDER BY reflect_at`, now).map((item) => item.id)
   }
 
   nextReflectionAt(): number | null {
-    return this.#get<{ at: number | null }>('SELECT min(reflect_at) AS at FROM threads')!.at
+    return this.#get<{ at: number | null }>(`SELECT min(reflect_at) AS at FROM threads WHERE ${NOT_REFLECTING}`)!.at
   }
 
   isReflecting(id: string): boolean {
@@ -733,20 +738,20 @@ export class Store {
   beginReflection(threadId: string): { id: string; model: string; call: Call } | undefined {
     return this.#tx(() => {
       const planned = this.#get<{ at: number | null }>('SELECT reflect_at AS at FROM threads WHERE id = ?', threadId)?.at
-      if (planned === null || planned === undefined) return undefined
+      if (planned === null || planned === undefined || this.#reflecting(threadId)) return undefined
       this.#run('UPDATE threads SET reflect_at = NULL WHERE id = ?', threadId)
       const agent = this.#reflector(threadId)
       const news = this.#news(threadId)
-      if (!agent || !news || !this.#consented(agent) || this.#reflecting(threadId) ||
+      if (!agent || !news || !this.#consented(agent) ||
         this.thread(threadId).archivedAt !== null || this.#latestTurn(threadId)?.status === 'active') return undefined
       const { model } = this.#model(agent.modelId)
       const id = randomUUID()
+      const material = this.#reflectMaterial(threadId, news)
       this.#run(
         `INSERT INTO reflections (id, thread_id, agent_id, model, manual, after_seq, upto_seq, status, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
-        id, threadId, agent.id, model, planned === 0 ? 1 : 0, news.after, news.upto, Date.now(),
+        id, threadId, agent.id, model, planned === 0 ? 1 : 0, news.after, material.upto, Date.now(),
       )
-      const material = this.#reflectMaterial(threadId, news)
       this.#materials.set(id, material)
       return { id, model, call: { kind: 'reflect', request: material.request } }
     })
@@ -783,16 +788,31 @@ export class Store {
         if (old) this.#run('UPDATE experiences SET replaced_by = ? WHERE id = ? AND version = ? AND replaced_by IS NULL', experienceId, old.id, old.version)
       }
       this.#run(`UPDATE reflections SET status = 'done', learned = ? WHERE id = ?`, saved, id)
+      // 这次没装下的接着总结。讨论已有新的计划时，以新的为准。
+      if (material.more) this.#run('UPDATE threads SET reflect_at = coalesce(reflect_at, ?) WHERE id = ?', Date.now(), row.threadId)
     })
   }
 
-  /** 用代号组织材料，并给出代号与 ID 的对照。 */
+  /**
+   * 用代号组织材料，并给出代号与 ID 的对照。
+   * 新内容从最早的开始取，一次装不下就分几次，因此不会有用户的话没看过就被当作总结过。余下的篇幅给前文。
+   */
   #reflectMaterial(threadId: string, { after, upto }: { after: number; upto: number }): Material {
     const members = this.#members(threadId)
     const owners = new Map<string, string | null>([['all', null]])
     members.forEach((agent, index) => owners.set(`m${index + 1}`, agent.id))
     const codes = new Map([...owners].map(([code, id]) => [id, code]))
-    const spoken = recent(this.#spoken(threadId).filter((item) => item.seq <= upto), REFLECT_BUDGET)
+    const all = this.#spoken(threadId).filter((item) => item.seq <= upto)
+    const news = all.filter((item) => item.seq > after)
+    const batch: Spoken[] = []
+    let left = REFLECT_BUDGET
+    for (const item of news) {
+      left -= estimateTokens(item.text)
+      // 至少包含一条用户的话，否则这一次没有可学的。
+      if (left < 0 && batch.some(isFeedback)) break
+      batch.push(item)
+    }
+    const spoken = [...recent(all.filter((item) => item.seq <= after), Math.max(REFLECT_BUDGET - batch.reduce((sum, item) => sum + estimateTokens(item.text), 0), 0)), ...batch]
     const experiences = this.listExperiences().filter((item) => item.enabled === 1 && item.replacedBy === null && codes.has(item.ownerId))
     const request: ReflectRequest = {
       members: members.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })),
@@ -806,7 +826,7 @@ export class Store {
       })),
     }
     return {
-      request, owners, sources: new Map(spoken.map((item) => [`s${item.seq}`, item.id])),
+      request, owners, upto: batch.at(-1)!.seq, more: batch.length < news.length, sources: new Map(spoken.map((item) => [`s${item.seq}`, item.id])),
       known: new Map(experiences.map((item, index) => [`e${index + 1}`, { id: item.id, version: item.version }])),
     }
   }

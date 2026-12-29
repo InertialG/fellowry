@@ -659,6 +659,42 @@ test('总结期间可以继续提问；成员或讨论被删除时不留下相�
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 })
 
+test('总结期间新一轮也到了该总结的时候，等这次结束后接着总结', async () => {
+  store = new Store(db, undefined, 0)
+  engine = new Engine(store, provider)
+  const reflections = () => provider.all.filter((item) => item.call.kind === 'reflect')
+  send(a, '第一问')
+  await provider.calls.at(-1)!.resolve('答')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(reflections().length, 1)
+  send(a, '总结期间的反馈')
+  await provider.calls.at(-1)!.resolve('好')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(reflections().length, 1)
+  await reflections()[0]!.resolve('{"learned":[]}')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const { call } = reflections()[1]!
+  assert.ok(call.kind === 'reflect')
+  assert.deepEqual(call.request.messages.filter((item) => item.fresh).map((item) => item.text), ['总结期间的反馈', '好'])
+})
+
+test('新内容一次装不下时分几次总结，用户的话都会送到', async () => {
+  const long = '长'.repeat(20_000)
+  send(a, long)
+  await provider.calls.at(-1)!.resolve('收到')
+  send(a, '第二条反馈')
+  await provider.calls.at(-1)!.resolve('好')
+  const { request, resolve } = await reflect(a)
+  assert.deepEqual(request.messages.map((item) => [item.text, item.fresh]), [[long, true]])
+  await resolve('{"learned":[]}')
+  const { call, resolve: finish } = provider.all.at(-1)!
+  assert.ok(call.kind === 'reflect')
+  assert.deepEqual(call.request.messages.map((item) => [item.text, item.fresh]), [[long, false], ['收到', true], ['第二条反馈', true], ['好', true]])
+  await finish('{"learned":[]}')
+  assert.deepEqual(store.threadDetail(a.id).reflections.map((item) => [item.status, item.uptoSeq]), [['done', 1], ['done', 4]])
+  assert.equal(store.nextReflectionAt(), null)
+})
+
 test('总结失败不影响讨论，内容留到下次再总结', async () => {
   await corrected()
   await (await reflect(a)).resolve('不是 JSON')
