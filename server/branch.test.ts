@@ -338,6 +338,20 @@ test('公共记录还没整理完就另开讨论，剩下的在新讨论里接�
   slow.resolve('{"add":[],"drop":[]}')
 })
 
+test('从较早的地方分出去，不带后来才定下的事', async () => {
+  const room = open('讨论', '甲')
+  answer = (call) => (call.kind === 'record' ? JSON.stringify({ add: [/200/.test(lastOf(call)) ? '预算 200' : '预算 100'], drop: /200/.test(lastOf(call)) ? ['f2'] : [] }) : undefined)
+  store.addFact(room.id, '用户写的'); await pause(5)
+  await say(room, '预算 100'); await pause(5)
+  await say(room, '改成 200')
+  const facts = (id: string) => store.facts(id).map((item) => item.text)
+  assert.deepEqual(facts(room.id), ['用户写的', '预算 200'])
+  const branch = store.branchRoom(room.id, 2, '另一条路')
+  assert.deepEqual(facts(branch.id), ['用户写的'])
+  engine.tidy(branch.id); await pause(1)
+  assert.deepEqual(facts(branch.id), ['用户写的', '预算 100'])
+})
+
 test('删掉原来的讨论后，分出去的讨论里成员会重新读到带过来的发言', async () => {
   const first = open('一', '甲')
   await say(first, '口令是蓝鲸')

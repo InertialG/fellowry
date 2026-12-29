@@ -260,13 +260,17 @@ export class Store {
       const now = Date.now()
       // 原来的讨论还没整理进公共记录的发言，在这边也留着待整理。
       const { recorded } = this.#get<{ recorded: number }>('SELECT recorded_seq AS recorded FROM rooms WHERE id = ?', id)!
+      // 公共记录已经包含分出位置之后的事时，不带自动记的，由带过来的发言重新整理。
+      const later = recorded > seq
+      const until = this.posts(id).find((item) => item.seq > seq)?.createdAt ?? now
       this.#run('INSERT INTO rooms (id, title, notice, parent_id, parent_seq, recorded_seq, demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        next, title, source.notice, id, seq, Math.min(seq, recorded), source.demo, now)
+        next, title, source.notice, id, seq, later ? 0 : recorded, source.demo, now)
       for (const post of this.posts(id).filter((item) => item.seq <= seq)) {
         this.#run('INSERT INTO posts (id, room_id, seq, agent_id, author, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           randomUUID(), next, post.seq, post.agentId, post.author, post.kind, post.text, post.createdAt)
       }
-      for (const fact of this.facts(id)) this.#run('INSERT INTO facts (id, room_id, text, fixed, created_at) VALUES (?, ?, ?, ?, ?)', randomUUID(), next, fact.text, fact.fixed, now)
+      const facts = this.#all<Fact>('SELECT id, text, fixed FROM facts WHERE room_id = ? AND (fixed = 0 AND ? = 0 OR fixed = 1 AND created_at <= ?) ORDER BY created_at, rowid', id, Number(later), until)
+      for (const fact of facts) this.#run('INSERT INTO facts (id, room_id, text, fixed, created_at) VALUES (?, ?, ?, ?, ?)', randomUUID(), next, fact.text, fact.fixed, now)
       this.#run('INSERT INTO room_members (room_id, agent_id, read_seq, joined_at) SELECT ?, agent_id, min(read_seq, ?), joined_at FROM room_members WHERE room_id = ? ORDER BY rowid', next, seq, id)
       return this.room(next)
     })
