@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { api, type Act, type Agent, type State } from './api.ts'
 import { DeleteMember, ExperienceList } from './experiences.tsx'
+import { PageBar } from './ui.tsx'
 
 export function MemberPage({ agent, state, act }: {
   agent: Agent; state: State; act: Act
@@ -25,7 +26,7 @@ export function MemberPage({ agent, state, act }: {
 
   return (
     <article>
-      <h2>{agent.name}</h2>
+      <PageBar title={agent.name} />
       <form className="stack" onSubmit={save}>
         <label>姓名<input required maxLength={50} value={draft.name} onChange={(event) => set({ name: event.target.value })} /></label>
         <label>简介<input maxLength={500} value={draft.intro} onChange={(event) => set({ intro: event.target.value })} /></label>
@@ -38,7 +39,7 @@ export function MemberPage({ agent, state, act }: {
           </select>
         </label>
         <p className="hint">修改工作说明或模型后，这位成员正在生成的回答会作废。改名和改简介不影响。</p>
-        <div className="row"><button>保存</button>{saved === draft && <span className="hint">已保存</span>}</div>
+        <div className="row"><button className="primary">保存</button>{saved === draft && <span className="hint">已保存</span>}</div>
       </form>
       {draft.version !== agent.version && (
         <p className="error">资料已在别处改动。<button onClick={() => setDraft(agent)}>载入最新内容</button></p>
