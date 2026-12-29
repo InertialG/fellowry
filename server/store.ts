@@ -11,6 +11,10 @@ import { SIMULATED_MODELS, type Call, type ModelProfile, type ModelResult, type 
 export const HISTORY_BUDGET = 16_000
 const DECIDE_BUDGET = 6000
 const REFLECT_BUDGET = 12_000
+/** 总结失败后隔多久再试，都失败就等下一次讨论停下来。 */
+const REFLECT_RETRY_MS = [30_000, 120_000, 600_000]
+/** 重试也不会好的失败，要用户先处理。 */
+const HOPELESS = ['provider_auth', 'provider_balance', 'content_filtered']
 const NOT_REFLECTING = `NOT EXISTS (SELECT 1 FROM reflections WHERE thread_id = threads.id AND status = 'running')`
 /** 一次带入的经验合计上限。放不下时优先带与问题相关的。 */
 export const EXPERIENCE_BUDGET = 2000
@@ -46,6 +50,8 @@ export type Experience = {
   /** 被哪条新经验取代。被取代的不再带入，撤回新的就恢复。 */
   replacedBy: string | null
   createdAt: number
+  /** 早期版本从成员的回答整段存下、此后没有改过的。没有提炼过。 */
+  raw: number
 }
 /** 用户看到并确认过的那一版经验。 */
 export type ExperienceRef = { id: string; version: number }
@@ -84,7 +90,9 @@ const AGENT = 'id, name, intro, instructions, model_id AS modelId, version, conf
 const THREAD = 'id, title, background, turn_version AS turnVersion, archived_at AS archivedAt'
 const EXPERIENCE = `id, text, condition, owner_id AS ownerId, source_thread_id AS sourceThreadId,
   source_message_id AS sourceMessageId, source_deleted AS sourceDeleted, enabled, version,
-  origin, reflection_id AS reflectionId, replaced_by AS replacedBy, created_at AS createdAt`
+  origin, reflection_id AS reflectionId, replaced_by AS replacedBy, created_at AS createdAt,
+  origin = 'user' AND EXISTS (SELECT 1 FROM messages m WHERE m.id = experiences.source_message_id AND m.agent_id IS NOT NULL
+    AND trim(m.text) = trim(experiences.text)) AS raw`
 const TURN = `SELECT t.id, t.thread_id AS threadId, t.mode, t.question_id AS questionId, t.status, t.reason,
   r.id AS runId, r.kind AS step, r.agent_id AS agentId, r.note, r.provider, r.model
   FROM turns t JOIN runs r ON r.turn_id = t.id AND r.step = (SELECT max(step) FROM runs WHERE turn_id = t.id)`
@@ -239,11 +247,18 @@ export class Store {
 
   /** 页面用的经验列表：附上来源原话和带入过多少次回答。 */
   describeExperiences() {
-    return this.#all<Experience & { sourceText: string | null; uses: number }>(
+    return this.#all<Experience & { sourceText: string | null; uses: number; /** 整段存下的这条，已有哪条自动经验讲的是同一处。 */ refinedBy: string | null }>(
       `WITH used AS (SELECT json_extract(j.value, '$.id') AS used_id, count(*) AS n FROM runs r, json_each(r.experiences) j
          WHERE r.kind = 'reply' AND r.status = 'done' GROUP BY 1)
        SELECT ${EXPERIENCE}, (SELECT substr(m.text, 1, 300) FROM messages m WHERE m.id = experiences.source_message_id) AS sourceText,
-         coalesce((SELECT n FROM used WHERE used_id = experiences.id), 0) AS uses
+         coalesce((SELECT n FROM used WHERE used_id = experiences.id), 0) AS uses,
+         (SELECT e.id FROM messages m JOIN messages said ON said.thread_id = m.thread_id AND said.seq IN (
+              (SELECT max(seq) FROM messages WHERE thread_id = m.thread_id AND seq < m.seq AND agent_id IS NULL AND kind = 'chat'),
+              (SELECT min(seq) FROM messages WHERE thread_id = m.thread_id AND seq > m.seq AND agent_id IS NULL AND kind = 'chat'))
+            JOIN experiences e ON e.source_message_id = said.id AND e.origin = 'auto' AND e.enabled = 1 AND e.replaced_by IS NULL
+              AND (e.owner_id IS NULL OR e.owner_id = experiences.owner_id)
+          WHERE m.id = experiences.source_message_id AND m.agent_id IS NOT NULL AND experiences.origin = 'user'
+            AND trim(m.text) = trim(experiences.text) ORDER BY e.created_at DESC LIMIT 1) AS refinedBy
        FROM experiences ORDER BY owner_id IS NOT NULL, created_at, rowid`,
     )
   }
@@ -684,7 +699,7 @@ export class Store {
       const chosen = offered[Number(action.id.slice(1)) - 1]
       // 选中的成员在选人期间换成了不能用的模型，也按不合格处理。
       if (chosen !== undefined && available.includes(chosen)) return this.#schedule(run.turnId, { kind: 'decision', action: { ...action, id: chosen } })
-      if (run.replies === 0 && available.length > 0) return this.#schedule(run.turnId, { kind: 'decision', action: { action: 'agent', id: available[0]!, text: '' } })
+      if (run.replies === 0 && available.length > 0) return this.#pickDefault(run)
       action = { action: 'stop', text: run.replies === 0 ? '目前没有成员可以回答，请检查成员的模型设置。' : '已经回答过了' }
     }
     // 向用户提问，或者一个人都没回答就结束时，要让用户看到原因。
@@ -692,7 +707,15 @@ export class Store {
     this.#schedule(run.turnId, { kind: 'decision', action })
   }
 
-  /** 供应商失败、超时或返回空内容。不自动重试。 */
+  /** 选不出人时的默认人选：问题里提到名字的，否则第一位。 */
+  #pickDefault(run: RunRow): void {
+    const { text } = this.#get<{ text: string }>('SELECT text FROM messages WHERE id = ?', run.questionId)!
+    const candidates = this.#candidates(run)
+    const agent = candidates.find((item) => text.includes(item.name)) ?? candidates[0]!
+    this.#schedule(run.turnId, { kind: 'decision', action: { action: 'agent', id: agent.id, text: '' } })
+  }
+
+  /** 供应商失败、超时或返回空内容。不自动重试回答，选人失败则直接请默认人选。 */
   fail(runId: string, error: 'timeout' | 'empty_reply' | ProviderFailure, usage: Usage | null = null): void {
     this.#tx(() => {
       const run = this.#runRow(runId)
@@ -702,6 +725,7 @@ export class Store {
       this.#run(`UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`, error, Date.now(), runId)
       // 已经有人回答过，选人失败就当作到此为止，不必让用户处理。
       if (run.kind === 'decide' && run.replies > 0) return this.#finish(run.turnId, run.threadId)
+      if (run.kind === 'decide' && !HOPELESS.includes(error) && !this.#dropIfOutdated(run) && this.#candidates(run).length > 0) return this.#pickDefault(run)
       this.#run(`UPDATE turns SET status = 'failed', reason = ? WHERE id = ? AND status = 'active'`, error, run.turnId)
     })
   }
@@ -768,7 +792,16 @@ export class Store {
       const { request, owners, sources, known } = material
       const learned = 'error' in result ? undefined : acceptLearned(parseJson(result.text), request)
       if (!learned) {
-        this.#run(`UPDATE reflections SET status = 'failed', error = ? WHERE id = ?`, 'error' in result ? result.error : 'malformed', id)
+        const error = 'error' in result ? result.error : 'malformed'
+        this.#run(`UPDATE reflections SET status = 'failed', error = ? WHERE id = ?`, error, id)
+        // 有新消息就重新计次。不能按总结的范围计：内容太长分批时，范围不随新消息变化。
+        const { count } = this.#get<{ count: number }>(
+          `SELECT count(*) AS count FROM reflections WHERE thread_id = ? AND status = 'failed'
+           AND created_at >= (SELECT max(created_at) FROM messages WHERE thread_id = ?)`, row.threadId, row.threadId,
+        )!
+        const wait = HOPELESS.includes(error) ? undefined : REFLECT_RETRY_MS[count - 1]
+        // 讨论已有新的计划时，以新的为准。
+        if (wait !== undefined) this.#run('UPDATE threads SET reflect_at = coalesce(reflect_at, ?) WHERE id = ?', Date.now() + wait, row.threadId)
         return
       }
       let saved = 0
@@ -819,10 +852,10 @@ export class Store {
       messages: spoken.map((item) => ({
         id: `s${item.seq}`, author: item.kind === 'host' ? '主持人' : item.author, text: item.text, fresh: item.seq > after,
       })),
-      // 用户写的或改过的经验以用户为准，不会被自动取代。
+      // 用户写的、改过的或亲手保存的经验以用户为准，不会被自动取代。
       known: experiences.map((item, index) => ({
         id: `e${index + 1}`, owner: codes.get(item.ownerId)!, text: item.text, condition: item.condition,
-        replaceable: item.origin === 'auto' && item.version === 1,
+        replaceable: item.origin === 'auto' && item.version === 1, raw: item.raw === 1,
       })),
     }
     return {

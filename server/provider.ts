@@ -36,10 +36,13 @@ export type ProviderFailure =
 export class ProviderError extends Error {
   readonly failure: ProviderFailure
   readonly usage: Usage | null
-  constructor(failure: ProviderFailure, usage: Usage | null = null) {
+  /** 状态码或结束原因，只写进日志。 */
+  readonly detail: string
+  constructor(failure: ProviderFailure, usage: Usage | null = null, detail = '') {
     super(failure)
     this.failure = failure
     this.usage = usage
+    this.detail = detail
   }
 }
 

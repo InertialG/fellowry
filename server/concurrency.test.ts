@@ -626,6 +626,67 @@ test('新经验取代旧的自动经验，在途回答不受影响；撤回新�
   assert.equal(sent().some((item) => item.includes('旧做法')), true)
 })
 
+test('早先整段存下的回答不会被自动取代，但会指出同一处已有提炼后的经验', async () => {
+  await corrected()
+  const [, answer, , after] = store.threadDetail(a.id).messages
+  const raw = store.createExperience({ text: after!.text, ownerId: jia.id, sourceMessageId: after!.id })
+  store.createExperience({ text: '改过的说法', ownerId: jia.id, sourceMessageId: answer!.id })
+  const { request, resolve } = await reflect(a)
+  assert.deepEqual(request.known.map((item) => [item.text, item.raw, item.replaceable]), [['好的', true, false], ['改过的说法', false, false]])
+  await resolve(JSON.stringify({ learned: [lesson({ replaces: 'e1' })] }))
+  const learned = store.listExperiences().find((item) => item.origin === 'auto')!
+  assert.deepEqual(store.describeExperiences().map((item) => [item.text, item.replacedBy, item.refinedBy]), [
+    ['好的', null, learned.id], ['改过的说法', null, null], [learned.text, null, null],
+  ])
+  // 归属不覆盖原来那位成员的，不能当作替代。
+  const yi = store.createAgent({ name: '乙' })
+  store.updateExperience(learned.id, { expectedVersion: 1, ownerId: yi.id })
+  assert.equal(store.describeExperiences().find((item) => item.id === raw.id)!.refinedBy, null)
+  store.updateExperience(learned.id, { expectedVersion: 2, ownerId: null })
+  assert.equal(store.describeExperiences().find((item) => item.id === raw.id)!.refinedBy, learned.id)
+  store.updateExperience(raw.id, { expectedVersion: 1, enabled: false })
+  assert.equal(store.experience(raw.id).enabled, 0)
+})
+
+test('总结失败后自动再试，次数有限；余额不足这类失败不重试', async () => {
+  const retryNow = () => { db.exec('UPDATE threads SET reflect_at = 1 WHERE reflect_at IS NOT NULL'); engine.sync() }
+  const reflections = () => provider.all.filter((item) => item.call.kind === 'reflect')
+  // 内容超出一次总结的篇幅，新消息不改变这一批的范围。
+  send(a, '长'.repeat(13_000))
+  await provider.calls.at(-1)!.resolve('收到')
+  await (await reflect(a)).reject()
+  assert.ok(store.nextReflectionAt()! > Date.now())
+  for (const count of [2, 3, 4]) {
+    retryNow()
+    assert.equal(reflections().length, count)
+    await reflections().at(-1)!.reject()
+  }
+  assert.equal(store.nextReflectionAt(), null)
+  store.requestReflection(a.id)
+  const begun = store.beginReflection(a.id)!
+  store.finishReflection(begun.id, { error: 'provider_balance', usage: null })
+  assert.equal(store.nextReflectionAt(), null)
+  // 有新的讨论后重新开始计。
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  send(a, '再问')
+  await provider.calls.at(-1)!.resolve('答')
+  await (await reflect(a)).reject()
+  assert.notEqual(store.nextReflectionAt(), null)
+})
+
+test('选人失败时直接请问题里提到的成员，没提到就请第一位', async () => {
+  const yi = store.invite(a.id, { name: '乙' })
+  const turn = sendAuto(a, '乙怎么看')
+  await provider.all.at(-1)!.reject()
+  assert.equal(provider.calls.at(-1)!.request.agentName, yi.name)
+  await provider.calls.at(-1)!.resolve('回答')
+  await provider.all.at(-1)!.reject()
+  assert.equal(status(turn), 'done')
+  sendAuto(a, '都可以说')
+  await provider.all.at(-1)!.reject()
+  assert.equal(provider.calls.at(-1)!.request.agentName, '甲')
+})
+
 test('同样的做法可以扩大到全体成员，或只修正适用情况', () => {
   const request = {
     members: [{ id: 'm1', name: '甲', intro: '' }], messages: [{ id: 's1', author: null, text: '大家都要', fresh: true }],
