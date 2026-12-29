@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, before, beforeEach, test } from 'node:test'
-import { chromium, type Browser, type Page } from 'playwright-core'
+import { chromium, type Browser, type Page, type Route } from 'playwright-core'
 import { start, tempDb } from '../server/test-server.ts'
 
 let browser: Browser
@@ -152,6 +152,27 @@ test('登录过期时提示重新登录，未保存的内容保留，恢复后�
     await notice.waitFor({ state: 'detached' })
   }
   assert.equal(await intro.inputValue(), '还没保存')
+})
+
+test('登录过期或断线期间写的问题，恢复后不用再改动就能发送', async () => {
+  await newThread('讨论')
+  await page.getByRole('button', { name: /邀请新成员/ }).click()
+  await member('成员 1').waitFor()
+
+  for (const [index, fail] of [
+    (route: Route) => route.fulfill({ status: 401, body: '' }),
+    (route: Route) => route.abort(),
+  ].entries()) {
+    await page.route('**/api/**', fail)
+    const failed = page.waitForEvent('requestfinished', (request) => request.url().endsWith('/preview')).catch(() => {})
+    const aborted = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/preview')).catch(() => {})
+    await question().fill(`[延迟 0] 问题${index}`)
+    await Promise.race([failed, aborted])
+    assert.equal(await sendButton().isDisabled(), true)
+    await page.unroute('**/api/**')
+    await sendButton().click()
+    await page.getByText(`「[延迟 0] 问题${index}」`).waitFor()
+  }
 })
 
 test('经验从保存、带入、查看来源到随讨论删除', async () => {

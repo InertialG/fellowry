@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, ApiError, type Act, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
+import { api, ApiError, LoginExpired, type Act, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
 import { clearSentDraft, setDraft, useDraft } from './drafts.ts'
 import { DeleteThread, ExperienceEditor, ProvidedList, scopeLabel } from './experiences.tsx'
 
@@ -28,6 +28,7 @@ export function ThreadPage({ id, messageId, state, act }: {
   const [chosen, setChosen] = useState('')
   const [sending, setSending] = useState(false)
   /** key 记录预览依据的输入，只有与页面现状一致时才能发送。 */
+  const [previewAttempt, setPreviewAttempt] = useState(0)
   const [previewed, setPreviewed] = useState<{ key: string; value: Preview | string } | null>(null)
   /** 本次取消带入的经验。只对当前选中的成员有效，发送后清空。 */
   const [exclusion, setExclusion] = useState<{ agentId: string; ids: readonly string[] }>({ agentId: '', ids: [] })
@@ -73,16 +74,24 @@ export function ThreadPage({ id, messageId, state, act }: {
   useEffect(() => {
     if (!target) return
     let current = true
-    const timer = setTimeout(() => {
+    let timer = setTimeout(() => {
       api<Preview>('POST', `/threads/${id}/preview`, {
         agentId: target.id, excluded: excluded.map((item) => ({ id: item })), ...(retryOf === undefined ? { text } : { retryOf }),
       }).then(
         (value) => { if (current) setPreviewed({ key: previewKey, value }) },
-        (cause) => { if (current) setPreviewed(cause instanceof ApiError ? { key: previewKey, value: cause.message } : null) },
+        (cause) => {
+          if (!current) return
+          // 内容本身有问题时显示原因；登录过期、断线或服务暂不可用时稍后自动重试，恢复后即可发送。
+          if (cause instanceof ApiError && cause.status < 500 && !(cause instanceof LoginExpired)) {
+            return setPreviewed({ key: previewKey, value: cause.message })
+          }
+          setPreviewed(null)
+          timer = setTimeout(() => setPreviewAttempt((attempt) => attempt + 1), 1000)
+        },
       )
     }, 200)
     return () => { current = false; clearTimeout(timer) }
-  }, [id, previewKey])
+  }, [id, previewKey, previewAttempt])
 
   if (missing) return <p className="empty">找不到该讨论。</p>
   if (!detail) return <p className="empty">正在读取。</p>
