@@ -7,12 +7,14 @@ import type { TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 /** 启动真实的服务进程，返回访问方法和强制结束方法。 */
-export async function start(t: TestContext, db: string) {
+export async function start(t: TestContext, db: string, env: Record<string, string> = {}) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./main.ts', import.meta.url))], {
-    env: { ...process.env, FELLOWRY_DB: db, PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, FELLOWRY_DB: db, PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   const exited = once(child, 'exit')
   const kill = async () => { child.kill('SIGKILL'); await exited }
+  /** 发出正常停止信号，返回退出码。 */
+  const stop = async () => { child.kill('SIGTERM'); return (await exited)[0] as number | null }
   t.after(kill)
   const url = await new Promise<string>((resolve, reject) => {
     let output = ''
@@ -30,7 +32,7 @@ export async function start(t: TestContext, db: string) {
     })
     return { status: response.status, body: await response.json() as any }
   }
-  return { url, api, kill }
+  return { url, api, kill, stop }
 }
 
 export function tempDb(t: TestContext) {

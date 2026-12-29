@@ -18,11 +18,34 @@ npm run build
 npm start        # http://127.0.0.1:4310
 ```
 
-数据保存在 `data/fellowry.db`，可用环境变量 `FELLOWRY_DB` 和 `PORT` 修改位置与端口。服务没有登录，只监听本机。
+数据保存在 `data/fellowry.db`，可用环境变量 `FELLOWRY_DB` 和 `PORT` 修改位置与端口。默认只监听本机，不需要登录。
 
 开发时分别运行 `npm run dev:server` 和 `npm run dev:web`，打开后者给出的地址。
 
 手动制造乱序：在一个讨论里问「[延迟 8] 问题」，再到另一个讨论里问「[延迟 2] 问题」。写「[失败]」会模拟模型报错。
+
+## 部署
+
+供其他机器访问时，服务须放在 HTTPS 反向代理和 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) 之后。谁能登录由 Access 的策略决定，应用自己不设密码，只核对 Access 附在每个请求上的签名凭据和邮箱。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `FELLOWRY_HOST` | `127.0.0.1` | 监听地址，镜像内为 `0.0.0.0` |
+| `PORT` | `4310` | 监听端口 |
+| `FELLOWRY_DB` | `data/fellowry.db` | 数据库文件，镜像内为 `/data/fellowry.db` |
+| `FELLOWRY_PUBLIC_URL` | 无 | 对外地址，如 `https://app.example`。代理须原样转发 `Host` |
+| `FELLOWRY_ACCESS_TEAM_URL` | 无 | Access 团队地址，如 `https://team.cloudflareaccess.com` |
+| `FELLOWRY_ACCESS_AUD` | 无 | 该 Access 应用的 AUD 标签 |
+| `FELLOWRY_ACCESS_EMAILS` | 无 | 允许的邮箱，用逗号分隔 |
+
+监听非本机地址或设置了对外地址时，三个 `ACCESS` 变量缺一个就拒绝启动。核对需要能从服务器访问 Access 团队地址；取不到公钥时拒绝请求，不会放行。
+
+- **镜像**：`docker build -t fellowry .`。合并到 `main` 后，CI 会发布 `ghcr.io/inertialg/fellowry:<提交编号>`（linux/amd64）。
+- **权限**：以 uid 10001 运行，支持只读根文件系统，只需 `/data` 可写。
+- **健康检查**：`GET /healthz`，不需要凭据，不核对 `Host`，不返回数据。
+- **停止**：收到 `SIGTERM` 后最多等 3 秒，把未完成的回答标为中断，关闭数据库后退出。
+- **更新**：同一数据库同时只能有一个进程，须先停旧实例再启动新实例（Kubernetes 用 `Recreate`）。
+- **备份**：正常停止后，复制 `fellowry.db` 一个文件即可。
 
 ## 检查
 
@@ -41,4 +64,6 @@ npm run build && npm run test:ui   # 用本机 Chrome，或以 CHROME_PATH 指�
 | `server/store.ts` | 数据库事务。版本核对、停止、失效和发布都在这里 |
 | `server/engine.ts` | 调用模型、超时和取消 |
 | `server/http.ts` | 本机接口与静态页面 |
+| `server/access.ts` | 核对 Cloudflare Access 的签名身份 |
+| `server/config.ts` | 读取并核对环境变量 |
 | `web/` | 页面 |

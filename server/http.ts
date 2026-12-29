@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { extname, join, normalize, sep } from 'node:path'
+import { KeysUnavailable, type Access } from './access.ts'
 import type { Engine } from './engine.ts'
 import { MODELS } from './provider.ts'
 import { AppError, type Store } from './store.ts'
@@ -11,9 +12,18 @@ const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
 }
 
+/** 页面只加载自身资源，且不允许被其他网站嵌入。 */
+const SECURITY_HEADERS = {
+  'content-security-policy': "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+}
+
+export type Gate = { publicHostname: string | null; access: Pick<Access, 'verify'> | null }
+
 type Handler = (params: string[], body: Fields) => unknown
 
-export function createApp(store: Store, engine: Engine, staticDir: string): Server {
+export function createApp(store: Store, engine: Engine, staticDir: string, { publicHostname, access }: Gate): Server {
   const routes: [method: string, pattern: RegExp, handler: Handler][] = [
     ['GET', /^\/api\/state$/, () => ({ models: MODELS, agents: store.listAgents(), threads: store.listThreads() })],
     ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
@@ -52,9 +62,17 @@ export function createApp(store: Store, engine: Engine, staticDir: string): Serv
 
   return createServer(async (request, response) => {
     try {
-      // 服务没有登录，只接受本机地址，防止外部网页借域名重绑定读取内容。
-      if (!isLocalHost(request.headers.host)) throw new AppError(403, 'host_not_allowed', '只接受本机访问')
       const path = (request.url ?? '/').split('?')[0]!
+      // 探测方用容器 IP 访问，因此不核对 Host，也不返回任何数据。
+      if (path === '/healthz' && request.method === 'GET') return send(response, 200, { ok: true })
+
+      // 只接受本机地址和配置的域名，防止外部网页借域名重绑定读取内容。
+      const hostname = hostnameOf(request.headers.host)
+      if (hostname === undefined || (hostname !== publicHostname && !LOCAL_HOSTS.has(hostname))) {
+        throw new AppError(403, 'host_not_allowed', '不接受从这个地址访问')
+      }
+      // Host 可以伪造，所以启用身份核对后，本机地址和静态页面也不例外。
+      if (access) await authenticate(access, request)
       if (!path.startsWith('/api/')) return await serveStatic(staticDir, path, request, response)
 
       const matches = routes.filter(([, pattern]) => pattern.test(path))
@@ -149,12 +167,22 @@ async function readBody(request: IncomingMessage): Promise<Fields> {
   return new Fields(value)
 }
 
-function isLocalHost(host: string | undefined): boolean {
-  return host !== undefined && LOCAL_HOSTS.has(host.replace(/:\d+$/, ''))
+function hostnameOf(host: string | undefined): string | undefined {
+  return host?.replace(/:\d+$/, '').toLowerCase()
+}
+
+async function authenticate(access: NonNullable<Gate['access']>, request: IncomingMessage): Promise<void> {
+  const token = request.headers['cf-access-jwt-assertion']
+  const verdict = await access.verify(typeof token === 'string' ? token : undefined).catch((error: unknown) => {
+    if (error instanceof KeysUnavailable) throw new AppError(503, 'access_keys_unavailable', '暂时无法核对登录身份，请稍后再试')
+    throw error
+  })
+  if (verdict === 'invalid') throw new AppError(401, 'login_required', '登录已失效，请重新登录')
+  if (verdict === 'email_not_allowed') throw new AppError(403, 'email_not_allowed', '这个邮箱不在允许名单中')
 }
 
 function send(response: ServerResponse, status: number, value: unknown): void {
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.writeHead(status, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   response.end(JSON.stringify(value))
 }
 
@@ -171,6 +199,7 @@ async function serveStatic(root: string, path: string, request: IncomingMessage,
   const content = await readFile(join(root, relative)).catch(() => {
     throw new AppError(404, 'not_found', path === '/' ? '页面尚未构建，请先运行 npm run build' : '找不到页面')
   })
-  response.writeHead(200, { 'content-type': type })
+  // 每次都重新读取，更新版本后不会继续使用旧页面。
+  response.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': 'no-cache' })
   response.end(content)
 }

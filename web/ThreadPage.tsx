@@ -32,7 +32,7 @@ export function ThreadPage({ id, state, act }: {
     try {
       setDetail(await api<ThreadDetail>('GET', `/threads/${id}`))
     } catch (cause) {
-      if (cause instanceof ApiError) setMissing(true)
+      if (cause instanceof ApiError && cause.status === 404) setMissing(true)
     }
   }, [id])
   useEffect(() => {
@@ -166,7 +166,7 @@ export function ThreadPage({ id, state, act }: {
               将发给{nameOf(preview.agentId)}（{preview.provider}，{preview.model}），带入
               {preview.hasBackground ? '固定背景、' : ''}此前 {preview.historyCount} 条消息
               {preview.omittedCount > 0 && `，最早的 ${preview.omittedCount} 条因过长未带入`}。
-              目前是模拟模型，内容不会离开本机。
+              目前是模拟模型，内容不会发给任何模型供应商。
             </p>
           )}
           <div className="row">

@@ -135,3 +135,21 @@ test('保存成员资料期间的新编辑保持未保存状态，再次保存�
   await intro.waitFor()
   assert.equal(await intro.inputValue(), '简介B')
 })
+
+test('登录过期时提示重新登录，未保存的内容保留，恢复后提示消失', async () => {
+  await newThread('讨论')
+  await page.getByRole('button', { name: /邀请新成员/ }).click()
+  await page.locator('nav a', { hasText: '成员 1' }).click()
+  const intro = page.getByLabel('简介')
+  await intro.fill('还没保存')
+
+  const notice = page.getByText('登录已过期')
+  for (const response of [{ status: 401, body: '' }, { status: 302, headers: { location: 'https://team.example/login' } }]) {
+    await page.route('**/api/**', (route) => route.fulfill(response))
+    await notice.waitFor()
+    assert.equal(await intro.inputValue(), '还没保存')
+    await page.unroute('**/api/**')
+    await notice.waitFor({ state: 'detached' })
+  }
+  assert.equal(await intro.inputValue(), '还没保存')
+})
