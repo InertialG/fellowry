@@ -19,3 +19,32 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run test:ui
+  container:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t fellowry .
+      # 只核对镜像能启动、探测通过、拒绝无凭据访问，并能正常停止。
+      - run: |
+          docker run -d --name app --read-only --memory 256m -v fellowry-data:/data -p 4310:4310 \
+            -e FELLOWRY_PUBLIC_URL=https://app.example \
+            -e FELLOWRY_ACCESS_TEAM_URL=https://team.example -e FELLOWRY_ACCESS_AUD=test \
+            -e FELLOWRY_ACCESS_EMAILS=me@example.com fellowry
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:4310/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4310/api/state)" = 401
+          docker stop app
+          docker logs app
+          test "$(docker inspect -f '{{.State.ExitCode}}' app)" = 0
+      # 合并到 main 后才发布，用提交编号作标签。
+      - if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/inertialg/fellowry:${{ github.sha }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag fellowry "$IMAGE"
+          docker push "$IMAGE"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { api, ApiError, type State } from './api.ts'
+import { api, ApiError, LoginExpired, type State } from './api.ts'
 import { ExperiencePage } from './experiences.tsx'
 import { MemberPage } from './MemberPage.tsx'
 import { ThreadPage } from './ThreadPage.tsx'
@@ -18,14 +18,17 @@ export function App() {
   const [view, setView] = useState(viewFromHash)
   const [error, setError] = useState('')
   const [offline, setOffline] = useState(false)
+  const [expired, setExpired] = useState(false)
   const [title, setTitle] = useState('')
 
   const refresh = useCallback(async () => {
     try {
       setState(await api<State>('GET', '/state'))
+      setExpired(false)
       setOffline(false)
-    } catch {
-      setOffline(true)
+    } catch (cause) {
+      setExpired(cause instanceof LoginExpired)
+      setOffline(!(cause instanceof LoginExpired))
     }
   }, [])
 
@@ -45,12 +48,19 @@ export function App() {
       await refresh()
       return true
     } catch (cause) {
-      setError(cause instanceof ApiError ? cause.message : '连接不上服务，请确认它仍在运行')
+      // 登录过期时另有提示，重新登录后会自动消失。
+      if (cause instanceof LoginExpired) setExpired(true)
+      else setError(cause instanceof ApiError ? cause.message : '连接不上服务，请确认它仍在运行')
       return false
     }
   }, [refresh])
 
-  if (!state) return <p className="empty">{offline ? '连接不上服务，正在重试。' : '正在读取。'}</p>
+  // 在新标签页登录，本页未保存的内容不会丢；登录后本页会自行恢复。
+  const expiredNotice = expired && (
+    <p role="alert" className="error">登录已过期。<a href="/" target="_blank" rel="noreferrer">重新登录</a>后回到本页即可继续。</p>
+  )
+
+  if (!state) return <div className="empty">{expiredNotice || (offline ? '连接不上服务，正在重试。' : '正在读取。')}</div>
 
   const createThread = (event: FormEvent) => {
     event.preventDefault()
@@ -97,6 +107,7 @@ export function App() {
         <a href="#experiences" aria-current={view?.kind === 'experiences' ? 'page' : undefined}>经验（{state.experiences.length}）</a>
       </nav>
       <main>
+        {expiredNotice}
         {(error || offline) && <p role="alert" className="error">{error || '连接不上服务，正在重试。'}</p>}
         {view?.kind === 'thread' && <ThreadPage key={view.id} id={view.id} messageId={view.messageId} state={state} act={act} />}
         {view?.kind === 'experiences' && <ExperiencePage state={state} act={act} />}

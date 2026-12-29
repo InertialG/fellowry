@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { symlinkSync } from 'node:fs'
+import { existsSync, symlinkSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { test } from 'node:test'
 import { start, tempDb } from './test-server.ts'
@@ -83,4 +83,22 @@ test('同一数据库不能同时启动第二个进程，换端口或换路径�
   await first.kill()
   const second = await start(t, db)
   assert.equal((await second.api('GET', `/api/turns/${turn.id}`)).body.status, 'interrupted')
+})
+
+test('收到停止信号后正常退出，未完成的回答标为中断，重启后可继续使用', async (t) => {
+  const db = tempDb(t)
+  const first = await start(t, db)
+  const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
+  const agent = (await first.api('POST', `/api/threads/${thread.id}/members`, {})).body
+  await first.api('POST', `/api/threads/${thread.id}/turns`, {
+    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题', experiences: [],
+    targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
+  })
+  assert.equal(await first.stop(), 0)
+  // 数据已全部并入主文件，此时复制单个文件即为完整备份。
+  assert.equal(existsSync(`${db}-wal`), false)
+
+  const second = await start(t, db)
+  const { latestTurn, messages } = (await second.api('GET', `/api/threads/${thread.id}`)).body
+  assert.deepEqual([latestTurn.status, latestTurn.reason, messages.length], ['interrupted', 'server_restarted', 1])
 })
