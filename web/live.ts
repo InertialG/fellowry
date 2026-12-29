@@ -17,6 +17,21 @@ function notifyText(): void {
 
 export function connect(): () => void {
   const changed = () => { for (const listener of changeListeners) listener() }
+  let source = open(changed)
+  const timer = setInterval(() => {
+    // 更新部署或登录过期时，浏览器会放弃重连，需要重新建立。
+    if (source.readyState === EventSource.CLOSED) source = open(changed)
+    changed()
+  }, POLL_MS)
+  document.addEventListener('visibilitychange', changed)
+  return () => {
+    source.close()
+    clearInterval(timer)
+    document.removeEventListener('visibilitychange', changed)
+  }
+}
+
+function open(changed: () => void): EventSource {
   const source = new EventSource('/api/events')
   source.addEventListener('drafts', (event) => {
     texts.clear()
@@ -30,13 +45,7 @@ export function connect(): () => void {
     notifyText()
   })
   source.addEventListener('changed', changed)
-  const timer = setInterval(changed, POLL_MS)
-  document.addEventListener('visibilitychange', changed)
-  return () => {
-    source.close()
-    clearInterval(timer)
-    document.removeEventListener('visibilitychange', changed)
-  }
+  return source
 }
 
 /** 正在生成的正文。 */

@@ -4,8 +4,9 @@ import { beforeEach, test } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
 import type { DatabaseSync } from 'node:sqlite'
 import { Engine } from './engine.ts'
+import { acceptLearned } from '../core/reflect.ts'
 import type { ModelRequest } from '../core/request.ts'
-import { ProviderError, type Call, type ModelResult, type Provider } from './provider.ts'
+import { ProviderError, SIMULATED_MODELS, type Call, type ModelResult, type Provider } from './provider.ts'
 import { openDatabase } from './schema.ts'
 import { AppError, Store, type Agent, type ExperienceRef, type Thread } from './store.ts'
 
@@ -525,6 +526,24 @@ test('自动接话：主持人的提问显示为消息；选人结果不合格�
   assert.deepEqual(texts(a), ['问题', '比较哪个时间段？', '去年', '回答'])
 })
 
+test('选人期间候选有变化时，代号仍按发出时的对应；选中的人不能用就换第一位', async () => {
+  const profile = { id: 'ext', provider: '外部', model: 'ext', label: '外部', disclosure: { version: '1', scope: '', text: '', links: [] } }
+  store = new Store(db, [...SIMULATED_MODELS, profile])
+  engine = new Engine(store, provider)
+  const yi = store.invite(a.id, { name: '乙' })
+  store.invite(a.id, { name: '丙' })
+  sendAuto(a, '问题')
+  // 乙换成还没确认过的供应商，不再是候选。
+  store.updateAgent(yi.id, { expectedVersion: 1, modelId: 'ext' })
+  await decide(pick('m3'))
+  assert.equal(provider.calls[0]!.request.agentName, '丙')
+  store.updateAgent(yi.id, { expectedVersion: 2, modelId: 'sim-brief' })
+  sendAuto(a, '再问')
+  store.updateAgent(yi.id, { expectedVersion: 3, modelId: 'ext' })
+  await decide(pick('m2'))
+  assert.equal(provider.calls[1]!.request.agentName, '甲')
+})
+
 test('只有一位成员或点名时不经过主持人', async () => {
   sendAuto(a, '问题')
   assert.deepEqual(kinds(), ['reply'])
@@ -579,7 +598,7 @@ test('来源不是用户的新消息、归属不明或重复的条目都不保�
   await corrected()
   const { resolve } = await reflect(a)
   await resolve(JSON.stringify({ learned: [
-    lesson({ source: 's2' }), lesson({ source: 's99' }), lesson({ who: 'm9' }), lesson({ text: '已有的做法。' }), lesson({ text: ' ' }), '乱写',
+    lesson({ source: 's2' }), lesson({ source: 's99' }), lesson({ who: 'm9' }), lesson({ text: '已有的做法。', when: '' }), lesson({ text: ' ' }), '乱写',
     lesson({ who: 'all', text: '有效的一条' }),
   ] }))
   assert.deepEqual(store.listExperiences().map((item) => item.text), ['已有的做法', '有效的一条'])
@@ -605,6 +624,20 @@ test('新经验取代旧的自动经验，在途回答不受影响；撤回新�
   store.deleteExperience(fresh.id, fresh.version)
   send(b, '再问')
   assert.equal(sent().some((item) => item.includes('旧做法')), true)
+})
+
+test('同样的做法可以扩大到全体成员，或只修正适用情况', () => {
+  const request = {
+    members: [{ id: 'm1', name: '甲', intro: '' }], messages: [{ id: 's1', author: null, text: '大家都要', fresh: true }],
+    known: [{ id: 'e1', owner: 'm1', text: '先列分母', condition: '核对时', replaceable: true }],
+  }
+  const accept = (change: object) => acceptLearned({ learned: [{ who: 'm1', text: '先列分母', when: '核对时', source: 's1', replaces: 'e1', ...change }] }, request)
+  assert.deepEqual(accept({}), [])
+  assert.deepEqual(accept({ who: 'all' })!.map((item) => [item.owner, item.replaces]), [['all', 'e1']])
+  assert.deepEqual(accept({ when: '写报告时' })!.map((item) => [item.condition, item.replaces]), [['写报告时', 'e1']])
+  // 反过来，全体成员已有的不必再记到个人名下。
+  const shared = { ...request, known: [{ ...request.known[0]!, owner: 'all' }] }
+  assert.deepEqual(acceptLearned({ learned: [{ who: 'm1', text: '先列分母', when: '核对时', source: 's1' }] }, shared), [])
 })
 
 test('总结期间可以继续提问；成员或讨论被删除时不留下相应的经验', async () => {

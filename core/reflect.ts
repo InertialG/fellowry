@@ -54,7 +54,8 @@ export function acceptLearned(raw: unknown, request: ReflectRequest): Learned[] 
   if (typeof raw !== 'object' || raw === null || !Array.isArray((raw as { learned?: unknown }).learned)) return undefined
   const sources = new Set(request.messages.filter((item) => item.fresh && item.author === null).map((item) => item.id))
   const owners = new Set(['all', ...request.members.map((item) => item.id)])
-  const seen = new Set(request.known.map((item) => normalize(item.text)))
+  // 做法、适用情况都相同，且归属已经覆盖到，才算重复。扩大到全体成员或只修正适用情况，仍是有效的新经验。
+  const have = request.known.map((item) => ({ owner: item.owner, key: keyOf(item.text, item.condition) }))
   const replaced = new Set<string>()
   const result: Learned[] = []
   for (const item of (raw as { learned: unknown[] }).learned) {
@@ -62,16 +63,17 @@ export function acceptLearned(raw: unknown, request: ReflectRequest): Learned[] 
     if (typeof item !== 'object' || item === null) continue
     const { who, text, when, source, replaces } = item as Record<string, unknown>
     if (typeof who !== 'string' || !owners.has(who) || typeof source !== 'string' || !sources.has(source)) continue
-    if (typeof text !== 'string' || text.trim() === '' || text.trim().length > MAX_TEXT || seen.has(normalize(text))) continue
+    if (typeof text !== 'string' || text.trim() === '' || text.trim().length > MAX_TEXT || typeof when !== 'string' && when != null) continue
     const condition = typeof when === 'string' ? when.trim() : ''
-    if (condition.length > MAX_CONDITION) continue
-    // 只能取代归属相同的旧经验，否则一位成员的看法会改掉全队的做法。
-    const old = request.known.find((known) => known.id === replaces && known.replaceable && known.owner === who && !replaced.has(known.id))
+    const key = keyOf(text, condition)
+    if (condition.length > MAX_CONDITION || have.some((item) => item.key === key && (item.owner === who || item.owner === 'all'))) continue
+    // 成员个人的新经验不能取代全体成员的，否则一位成员的看法会改掉全队的做法。
+    const old = request.known.find((known) => known.id === replaces && known.replaceable && (known.owner === who || who === 'all') && !replaced.has(known.id))
     if (old) replaced.add(old.id)
-    seen.add(normalize(text))
+    have.push({ owner: who, key })
     result.push({ owner: who, text: text.trim(), condition, source, replaces: old?.id ?? null })
   }
   return result
 }
 
-const normalize = (text: string) => text.replace(/[\s，。、；：！？,.;:!?「」"']/g, '').toLowerCase()
+const keyOf = (...parts: string[]) => parts.map((part) => part.replace(/[\s，。、；：！？,.;:!?「」"']/g, '').toLowerCase()).join('|')

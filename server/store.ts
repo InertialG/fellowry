@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { accept, next, MAX_REPLIES, type Turn as Progress } from '../core/controller.ts'
+import { accept, next, MAX_REPLIES, type Action, type Turn as Progress } from '../core/controller.ts'
 import { acceptLearned, type ReflectRequest } from '../core/reflect.ts'
 import type { Line } from '../core/request.ts'
 import { selectExperiences } from '../core/select.ts'
@@ -105,6 +105,8 @@ export class Store {
   readonly #quietMs: number
   /** 正在生成的正文，只在内存里。停下时保留用户已经看到的部分，其他原因作废时丢弃。 */
   readonly #drafts = new Map<string, string>()
+  /** 正在进行的选人用到的候选，按代号顺序。期间候选可能变化，因此以发出时的为准。 */
+  readonly #offered = new Map<string, string[]>()
   /** 正在进行的总结用到的代号对照。成员和经验可能在总结期间变化，因此以开始时的为准。 */
   readonly #materials = new Map<string, Material>()
   constructor(db: DatabaseSync, models: readonly ModelProfile[] = SIMULATED_MODELS, quietMs = QUIET_MS) {
@@ -609,10 +611,12 @@ export class Store {
 
   #decideCall(run: RunRow): Call {
     const { question, history, replies } = this.#conversation(run)
+    const candidates = this.#candidates(run)
+    this.#offered.set(run.id, candidates.map((agent) => agent.id))
     return {
       kind: 'decide',
       request: {
-        candidates: this.#candidates(run).map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })),
+        candidates: candidates.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })),
         background: this.thread(run.threadId).background,
         history: recent(history, DECIDE_BUDGET).map(lineOf), question: question.text, replies: replies.map(lineOf),
         remaining: MAX_REPLIES - run.replies,
@@ -656,24 +660,27 @@ export class Store {
       if (run) this.#recordUsage('runs', runId, result.usage)
       if (run?.status !== 'running' || this.#dropIfOutdated(run)) return 'stale'
       this.#run(`UPDATE runs SET status = 'done', finished_at = ? WHERE id = ?`, Date.now(), runId)
-      this.#drafts.delete(runId)
       if (run.kind === 'reply') {
         this.#insertMessage(run.threadId, result.text, run.agentId, runId)
         this.#schedule(run.turnId, { kind: 'reply' })
       } else this.#applyDecision(run, result.text)
+      this.#forget(runId)
       return 'published'
     })
   }
 
   /** 选人只是辅助：结果不合格时，还没人回答就请第一位成员，已有回答就到此为止。 */
   #applyDecision(run: RunRow, text: string): void {
-    const candidates = this.#candidates(run)
-    const accepted = accept(parseJson(text), { candidates: candidates.map((_, index) => `m${index + 1}`), replies: run.replies })
-    const action = accepted.ok ? accepted.action
-      : run.replies === 0 ? { action: 'agent' as const, id: 'm1', text: '' } : { action: 'stop' as const, text: '' }
+    const offered = this.#offered.get(run.id) ?? []
+    const available = this.#candidates(run).map((agent) => agent.id)
+    const accepted = accept(parseJson(text), { candidates: offered.map((_, index) => `m${index + 1}`), replies: run.replies })
+    let action: Action = accepted.ok ? accepted.action : { action: 'agent', id: '', text: '' }
     if (action.action === 'agent') {
-      const agent = candidates[Number(action.id.slice(1)) - 1]!
-      return this.#schedule(run.turnId, { kind: 'decision', action: { ...action, id: agent.id } })
+      const chosen = offered[Number(action.id.slice(1)) - 1]
+      // 选中的成员在选人期间换成了不能用的模型，也按不合格处理。
+      if (chosen !== undefined && available.includes(chosen)) return this.#schedule(run.turnId, { kind: 'decision', action: { ...action, id: chosen } })
+      if (run.replies === 0 && available.length > 0) return this.#schedule(run.turnId, { kind: 'decision', action: { action: 'agent', id: available[0]!, text: '' } })
+      action = { action: 'stop', text: run.replies === 0 ? '目前没有成员可以回答，请检查成员的模型设置。' : '已经回答过了' }
     }
     // 向用户提问，或者一个人都没回答就结束时，要让用户看到原因。
     if (action.action === 'user' || run.replies === 0) this.#insertMessage(run.threadId, action.text, null, run.id, 'host')
@@ -686,7 +693,7 @@ export class Store {
       const run = this.#runRow(runId)
       if (run) this.#recordUsage('runs', runId, usage)
       if (run?.status !== 'running') return
-      this.#drafts.delete(runId)
+      this.#forget(runId)
       this.#run(`UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`, error, Date.now(), runId)
       // 已经有人回答过，选人失败就当作到此为止，不必让用户处理。
       if (run.kind === 'decide' && run.replies > 0) return this.#finish(run.turnId, run.threadId)
@@ -836,6 +843,12 @@ export class Store {
     if (usage) this.#run(`UPDATE ${table} SET input_tokens = ?, output_tokens = ? WHERE id = ?`, usage.input, usage.output, id)
   }
 
+  /** 一次请求结束后，清掉它在内存里的内容。 */
+  #forget(runId: string): void {
+    this.#drafts.delete(runId)
+    this.#offered.delete(runId)
+  }
+
   /** 停下或插话时，把用户已经看到的部分留作一条消息。 */
   #keepDraft(threadId: string): void {
     const run = this.#get<{ id: string; agentId: string }>(
@@ -854,7 +867,7 @@ export class Store {
     const running = this.#all<{ id: string }>(
       `SELECT r.id FROM runs r JOIN turns t ON t.id = r.turn_id WHERE t.thread_id = ? AND t.status = 'active' AND r.status = 'running'`, threadId,
     )
-    for (const { id } of running) this.#drafts.delete(id)
+    for (const { id } of running) this.#forget(id)
     this.#run(
       `UPDATE runs SET status = 'stale', error = ?, finished_at = ? WHERE status IN ('queued', 'running')
        AND turn_id IN (SELECT id FROM turns WHERE thread_id = ? AND status = 'active')`,
@@ -931,7 +944,7 @@ export class Store {
       this.agent(run.agentId).configVersion === run.configVersion
     const reason = !current ? 'outdated' : this.#experiencesHold(run) ? undefined : 'experience_changed'
     if (!reason) return false
-    this.#drafts.delete(run.id)
+    this.#forget(run.id)
     this.#run(`UPDATE runs SET status = 'stale', error = ?, finished_at = ? WHERE id = ?`, reason, Date.now(), run.id)
     this.#run(`UPDATE turns SET status = 'superseded', reason = ? WHERE id = ? AND status = 'active'`, reason, run.turnId)
     return true

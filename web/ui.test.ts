@@ -165,6 +165,14 @@ test('断线时内容没有送达，恢复后再发不会重复提问', async ()
   assert.equal(await page.locator('.message.mine').count(), 2)
 })
 
+test('推送连接被拒绝后会重新建立，恢复逐字显示', async () => {
+  await page.route('**/api/events', (route) => route.fulfill({ status: 502, body: '' }), { times: 1 })
+  await page.reload()
+  await page.waitForRequest('**/api/events', { timeout: 8000 })
+  await begin('[延迟 2] 问题', ['青川'])
+  await page.locator('.streaming', { hasText: '模拟' }).waitFor()
+})
+
 test('登录过期时提示重新登录，未保存的内容保留，恢复后提示消失', async () => {
   await begin('[延迟 0] 一', ['青川'])
   await page.getByRole('navigation').getByRole('link', { name: /青川/ }).click()
