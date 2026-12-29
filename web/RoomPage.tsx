@@ -23,6 +23,7 @@ const REASONS: Record<string, string> = {
   provider_unreachable: '与模型服务的连接失败或中断。',
   content_filtered: '模型服务的内容审核拦下了这次回答。',
   empty_reply: '模型返回了空内容。',
+  memory_changed: '说话期间 TA 的记忆有删改，这次的话没有发出来，可以重来。',
 }
 
 type Round = RoomDetail['rounds'][number]

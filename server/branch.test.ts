@@ -221,6 +221,29 @@ test('整理期间忘掉的内容不会通过笔记回来', async () => {
   assert.deepEqual(store.trunk(idOf('甲')).map((item) => item.kind), ['talk'])
 })
 
+test('判断或说话期间删掉记忆，这一支作废，删掉的内容不会再说出来或写回', async () => {
+  await teach('乙')
+  const source = store.rooms()[0]!
+  const room = open('发布', '甲', '乙')
+  const slow = gate()
+  answer = (call) => (call.kind === 'judge' && nameOf(call) === '乙' ? slow.promise : undefined)
+  begin(room, '周五推送'); await pause(1)
+  store.deleteRoom(source.id)
+  slow.resolve(raise('会丢数据'))
+  await engine.idle()
+  assert.deepEqual([said(room), store.trunk(idOf('乙'))], [['用户：周五推送', '甲：甲的回答'], []])
+
+  await say(room, '乙说说', '乙')
+  const speaking = gate()
+  answer = (call) => (call.kind === 'speak' ? speaking.promise : undefined)
+  begin(room, '再说说', '乙'); await pause(1)
+  store.forget(store.trunk(idOf('乙'))[0]!.id)
+  speaking.resolve('带着旧内容')
+  await engine.idle()
+  assert.ok(!said(room).join().includes('带着旧内容'))
+  assert.deepEqual([store.trunk(idOf('乙')).length, store.detail(room.id).rounds.at(-1)!.reason], [0, 'memory_changed'])
+})
+
 test('公共记录自动更新，成员下次开口时看得到', async () => {
   const room = open('讨论', '甲', '乙')
   answer = (call) => (call.kind === 'record' ? '{"add":["周五发布"],"drop":[]}' : undefined)

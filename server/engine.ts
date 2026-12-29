@@ -115,6 +115,8 @@ export class Engine {
         if (signal.aborted) return
         const present = store.members(roomId).map((item) => item.id)
         if (present.length === 0) break
+        // 举手的依据已经被用户删掉的，不算数。
+        for (const item of [...hands]) if (store.fork(item.forkId)?.status !== 'raised') hands.splice(hands.indexOf(item), 1)
         const step = next({
           mode: round.targetId === null ? 'auto' : 'answer', target: round.targetId ?? undefined,
           // 刚说完的那位不紧接着再说。
@@ -219,8 +221,7 @@ export class Engine {
     if ('error' in result) return void store.dropFork(forkId, signal.aborted ? 'dropped' : 'failed', result.usage, signal.aborted ? '' : result.error)
     const judgement = acceptJudgement(parseJson(result.text), memory)
     if (!judgement) return void store.dropFork(forkId, 'failed', result.usage, 'malformed')
-    store.finishJudgement(forkId, judgement, result.usage, reading, result.text)
-    return judgement.speak ? { forkId, weight: judgement.weight } : undefined
+    return store.finishJudgement(forkId, judgement, result.usage, reading, result.text) && judgement.speak ? { forkId, weight: judgement.weight } : undefined
   }
 
   /** 从主干分一支来说，说完并回。返回有没有说。 */
@@ -259,6 +260,8 @@ export class Engine {
       store.dropFork(forkId, 'dropped', result.usage)
       return false
     }
+    // 说的时候用户删掉了 TA 的一部分记忆，这次的话可能还带着，不发出来，由用户重来。
+    if (store.fork(forkId)?.status === 'dropped') return { error: 'memory_changed', usage: result.usage }
     if (!store.merge(forkId, round.id, agent.id, reading, result.text, result.usage, { sourceRoomId })) store.dropFork(forkId, 'dropped', result.usage)
     return true
   }

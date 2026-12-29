@@ -226,6 +226,7 @@ export class Store {
   deleteRoom(id: string): void {
     this.#tx(() => {
       this.room(id)
+      for (const { agentId } of this.#all<{ agentId: string }>('SELECT DISTINCT agent_id AS agentId FROM segments WHERE room_id = ?', id)) this.#expire(agentId)
       this.#run('DELETE FROM segments WHERE room_id = ?', id)
       this.#run('DELETE FROM posts WHERE room_id = ?', id)
       this.#run('DELETE FROM rooms WHERE id = ?', id)
@@ -412,11 +413,11 @@ export class Store {
   }
   dropFork(id: string, status: 'dropped' | 'failed', usage: Usage | null = null, error = ''): void { this.#endFork(id, status, usage, error) }
 
-  /** reading 是判断时读到的内容，raw 是 TA 当时的输出，攒多了就把这一支也并回主干。 */
-  finishJudgement(id: string, judgement: Judgement, usage: Usage | null, reading?: Reading & { fresh: number }, raw = ''): void {
-    this.#tx(() => {
+  /** reading 是判断时读到的内容，raw 是 TA 当时的输出，攒多了就把这一支也并回主干。这一支已经作废时返回 false。 */
+  finishJudgement(id: string, judgement: Judgement, usage: Usage | null, reading?: Reading & { fresh: number }, raw = ''): boolean {
+    return this.#tx(() => {
       const fork = this.#get<Fork>(`SELECT ${FORK} FROM forks WHERE id = ?`, id)
-      if (!fork) return
+      if (fork?.status !== 'running') return false
       // 只认 TA 真的参加过、又不是眼前这个的讨论。
       const source = judgement.source === '' ? undefined : this.#get<{ id: string }>(
         'SELECT rooms.id FROM rooms JOIN room_members ON room_id = rooms.id WHERE agent_id = ? AND title = ? AND rooms.id <> ? ORDER BY rooms.created_at DESC LIMIT 1',
@@ -424,10 +425,11 @@ export class Store {
       this.#run('UPDATE forks SET thought = ?, hold = ?, fact = ?, point = ?, weight = ?, source_room_id = ? WHERE id = ?', judgement.thought, judgement.hold, judgement.fact, judgement.point, judgement.weight, source?.id ?? null, id)
       this.#endFork(id, judgement.speak ? 'raised' : 'quiet', usage)
       const cursor = fork.roomId ? this.#cursor(fork.roomId, fork.agentId) : undefined
-      if (judgement.speak || !reading || reading.fresh < ABSORB || !cursor || cursor.readSeq > reading.upto) return
+      if (judgement.speak || !reading || reading.fresh < ABSORB || !cursor || cursor.readSeq > reading.upto) return true
       this.#append(fork.agentId, fork.base, fork.roomId, id, reading.input, raw)
       this.#seen(fork.roomId!, fork.agentId, reading.upto, reading.state)
       this.#run('UPDATE forks SET absorbed = 1 WHERE id = ?', id)
+      return true
     })
   }
   fork(id: string): Fork | undefined { return this.#get(`SELECT ${FORK} FROM forks WHERE id = ?`, id) }
@@ -438,6 +440,7 @@ export class Store {
       const round = this.#get<Round>(`SELECT ${ROUND} FROM rounds WHERE id = ?`, roundId)
       const agent = this.agents().find((item) => item.id === agentId)
       if (!round || !agent || !this.members(round.roomId).some((item) => item.id === agentId)) return false
+      if (!['running', 'offered'].includes(this.fork(forkId)!.status)) return false
       const seq = this.#post(round.roomId, { text, agent, kind: options.cut ? 'partial' : 'chat', forkId })
       this.#append(agentId, this.fork(forkId)!.base, round.roomId, forkId, reading.input, options.cut ? `${text}\n（说到这里被打断）` : text)
       this.#seen(round.roomId, agentId, seq === reading.upto + 1 ? seq : reading.upto, reading.state)
@@ -457,8 +460,8 @@ export class Store {
   offer(forkId: string, reading: Reading, draft: string, usage: Usage | null): void {
     this.#tx(() => {
       // 写完之前用户已经挑了别的，或讨论已经往前走了，只留下内容。
-      const { roundId } = this.fork(forkId) ?? {}
-      const settled = !roundId || this.round(roundId).status !== 'active' || !!this.#get(`SELECT 1 FROM forks WHERE round_id = ? AND status = 'merged'`, roundId)
+      const { roundId, status } = this.fork(forkId) ?? {}
+      const settled = !roundId || status !== 'running' || this.round(roundId).status !== 'active' || !!this.#get(`SELECT 1 FROM forks WHERE round_id = ? AND status = 'merged'`, roundId)
       this.#run('UPDATE forks SET draft = ?, reading = ? WHERE id = ?', draft, JSON.stringify(reading), forkId)
       this.#endFork(forkId, settled ? 'dropped' : 'offered', usage)
     })
@@ -492,9 +495,20 @@ export class Store {
   /** 删除后清空预写日志，配合 secure_delete，使正文不再留在数据库文件里。 */
   #purge(): void { if (!this.#db.isTransaction) this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)') }
 
+  /** TA 的记忆被删掉一部分时，还没并回的几支可能带着删掉的内容，都作废。整理记忆的一支另有检查。 */
+  #expire(agentId: string): void {
+    this.#run(`UPDATE forks SET status = 'dropped' WHERE agent_id = ? AND kind <> 'fold' AND (status IN ('running', 'offered')
+      OR status = 'raised' AND round_id IN (SELECT id FROM rounds WHERE status = 'active'))`, agentId)
+  }
+
   /** 忘掉一段。整理成笔记的，连同原来的段落一起忘掉。 */
   forget(segmentId: string): void {
-    if (this.#run('DELETE FROM segments WHERE id = ? AND folded_into IS NULL', segmentId).changes === 0) throw new AppError(404, 'segment_not_found', '找不到这段记忆，可能已经整理过')
+    this.#tx(() => {
+      const segment = this.#get<{ agentId: string }>('SELECT agent_id AS agentId FROM segments WHERE id = ? AND folded_into IS NULL', segmentId)
+      if (!segment) throw new AppError(404, 'segment_not_found', '找不到这段记忆，可能已经整理过')
+      this.#expire(segment.agentId)
+      this.#run('DELETE FROM segments WHERE id = ?', segmentId)
+    })
     this.#purge()
   }
 
