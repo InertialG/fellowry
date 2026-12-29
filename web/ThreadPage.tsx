@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, LoginExpired, type Act, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
+import { Consent } from './consent.tsx'
 import { clearSentDraft, setDraft, useDraft } from './drafts.ts'
 import { DeleteThread, ExperienceEditor, ProvidedList, scopeLabel } from './experiences.tsx'
 
@@ -14,6 +15,11 @@ const REASONS: Record<string, string> = {
   server_restarted: '服务重启，这次回答中断。',
   timeout: '等待模型超时。',
   provider_error: '模型服务返回错误。',
+  provider_auth: '模型服务不接受当前密钥，需检查服务器上的配置。',
+  provider_balance: '模型服务账户余额不足，充值后可重新发送。',
+  provider_busy: '模型服务繁忙，请稍后重新发送。',
+  provider_unreachable: '与模型服务的连接失败或中断。',
+  content_filtered: '模型服务的内容审核拦下了这次回答。',
   empty_reply: '模型返回了空内容。',
 }
 
@@ -100,7 +106,7 @@ export function ThreadPage({ id, messageId, state, act }: {
 
   // 只按已展示的预览发送，预览与页面内容不同步时等待更新。
   const preview = previewed?.key === previewKey ? previewed.value : null
-  const ready = typeof preview === 'object' && preview !== null && preview.problem === null &&
+  const ready = typeof preview === 'object' && preview !== null && preview.problem === null && preview.disclosure === null &&
     preview.turnVersion === detail.turnVersion && preview.lastSeq === detail.messages.length &&
     // 服务端可能已有页面还没显示的经验，等清单一致再允许发送。
     sameItems(preview.experiences, applicable)
@@ -217,12 +223,16 @@ export function ThreadPage({ id, messageId, state, act }: {
           {target && <CarryIn state={state} items={applicable} excluded={excluded} disabled={sending}
             preview={typeof preview === 'object' ? preview : null} onChange={(ids) => setExclusion({ agentId: target.id, ids })} />}
           {problem && <p className="error">{problem}</p>}
+          {typeof preview === 'object' && preview?.disclosure && (
+            <Consent provider={preview.provider} disclosure={preview.disclosure} act={act} onAgreed={() => setPreviewAttempt((attempt) => attempt + 1)} />
+          )}
           {ready && (
             <p className="hint">
               将发给{target?.name}（{preview.provider}，{preview.model}），带入
               {preview.hasBackground ? '固定背景、' : ''}此前 {preview.historyCount} 条消息、{preview.experiences.filter((item) => item.selected).length} 条经验
               {preview.omittedCount > 0 && `，最早的 ${preview.omittedCount} 条因过长未带入`}。
-              目前是模拟模型，内容不会发给任何模型供应商。
+              {!preview.external && '这是模拟模型，内容不会发给任何模型供应商。'}
+              {!preview.external && state.models.some((item) => item.disclosure) && <a href={`#member/${preview.agentId}`}>改用真实模型</a>}
             </p>
           )}
           <div className="row">
