@@ -29,6 +29,8 @@ export class Engine {
   /** 把某个讨论里说到一半的内容立刻发出去。 */
   readonly #flush = new Map<string, () => void>()
   readonly #folding = new Set<string>()
+  /** 每个讨论最近一次整理公共记录。 */
+  readonly #recording = new Map<string, Promise<void>>()
   #closed = false
 
   constructor(store: Store, provider: Provider, live: Live | null = null, timeouts: Partial<Record<Call['kind'], number>> = {}) {
@@ -129,8 +131,11 @@ export class Engine {
           decisions++
           const action = await this.#decide(round, members.filter((item) => present.includes(item.id) && item.id !== previous), replies, decisions === 1, signal)
           if (signal.aborted) return
+          const still = store.members(roomId).map((item) => item.id)
+          // 会控想的时候，被请的那位已经移出：从剩下的人里重新请。
+          if (action?.action === 'agent' && !still.includes(action.id)) continue
           // 会控出错时不让讨论卡住：先听举手的，还没人说过就请第一位。
-          last = { kind: 'decision', action: action ?? (hands.length > 0 || replies > 0 ? { action: 'stop', text: '' } : { action: 'agent', id: present[0]!, text: '' }) }
+          last = { kind: 'decision', action: action ?? (hands.length > 0 || replies > 0 || still.length === 0 ? { action: 'stop', text: '' } : { action: 'agent', id: still[0]!, text: '' }) }
           asking = last.kind === 'decision' && last.action.action === 'user' ? last.action.text : ''
           continue
         }
@@ -164,7 +169,7 @@ export class Engine {
       quit.abort()
     }
     this.#live?.changed()
-    void this.#record(roomId, members[0]!).catch(() => {})
+    this.#record(roomId, members[0]!)
     for (const id of spoken) void this.fold(id).catch(() => {})
   }
 
@@ -277,8 +282,16 @@ export class Engine {
     return undefined
   }
 
+  /** 同一个讨论一次只整理一份：两份同时进行时，迟到的旧结果会把已经改掉的决定写回来。 */
+  #record(roomId: string, agent: Agent): void {
+    const work = (this.#recording.get(roomId) ?? Promise.resolve()).then(() => this.#update(roomId, agent)).catch(() => {}).finally(() => {
+      if (this.#recording.get(roomId) === work) this.#recording.delete(roomId)
+    })
+    this.#recording.set(roomId, work)
+  }
+
   /** 一轮结束后更新公共记录。失败就留到下一轮一起整理。 */
-  async #record(roomId: string, agent: Agent): Promise<void> {
+  async #update(roomId: string, agent: Agent): Promise<void> {
     const pending = this.#store.unrecorded(roomId)
     if (!pending || this.#closed) return
     const result = await this.#call(this.#store.modelOf(agent).model, { kind: 'record', messages: toRecord(pending) }, new AbortController().signal)

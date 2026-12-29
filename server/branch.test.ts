@@ -266,6 +266,34 @@ test('举手之后被移出讨论的成员不再发言，这一轮照常结束',
   assert.deepEqual([said(room).length, store.detail(room.id).rounds[0]!.status], [2, 'done'])
 })
 
+test('会控请的人在决定期间被移出，就从剩下的人里重新请', async () => {
+  const room = open('讨论', '甲', '乙')
+  const slow = gate()
+  answer = (call) => (call.kind === 'decide' && call.request.candidates.length === 2 ? slow.promise : undefined)
+  begin(room, '问题'); await pause(1)
+  store.leave(room.id, idOf('甲'))
+  slow.resolve(scores(4, 0))
+  await engine.idle()
+  assert.deepEqual(said(room), ['用户：问题', '乙：乙的回答'])
+})
+
+test('两轮挨得很近时，公共记录一份一份整理，改掉的决定不会被旧结果写回来', async () => {
+  const room = open('发布', '甲')
+  const slow = gate()
+  let records = 0
+  answer = (call) => {
+    if (call.kind !== 'record') return undefined
+    return ++records === 1 ? slow.promise : JSON.stringify({ add: ['周一发布'], drop: /周五发布/.test(lastOf(call)) ? ['f1'] : [] })
+  }
+  await say(room, '周五发布')
+  await say(room, '改到周一')
+  assert.equal(records, 1)
+  slow.resolve('{"add":["周五发布"],"drop":[]}')
+  await pause(5)
+  assert.equal(records, 2)
+  assert.deepEqual(store.facts(room.id).map((item) => item.text), ['周一发布'])
+})
+
 test('连续两次插话，每次说到一半的都排在新的话前面', async () => {
   const room = open('讨论', '甲')
   answer = (call, onText) => {
