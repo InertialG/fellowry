@@ -5,6 +5,7 @@ import { api, ApiError, type Act, type Provided, type State, type ThreadDetail }
 import { Composer } from './Composer.tsx'
 import { PageHeader } from './components/PageHeader.tsx'
 import { Avatar, Badge, Button, cn, Field, inputStyle, Menu, MenuItem, Modal, Popover } from './components/ui.tsx'
+import { useReveal } from './reveal.ts'
 import { DeleteThread, ExperienceCard, ExperienceEditor } from './experiences.tsx'
 import { useServer, useText } from './live.ts'
 import { Invite, ThreadInfo } from './members.tsx'
@@ -77,7 +78,7 @@ export function ThreadPage({ id, messageId, state, act, menu }: {
                 <Growth detail={detail} state={state} act={act} seq={message.seq} />
               </Fragment>
             ))}
-            {active && <Working detail={detail} />}
+            {active && <Working key={turn.runId} detail={detail} />}
             {turn && !active && turn.status !== 'done' && (
               <p role="status" className="mt-5 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
                 {REASONS[turn.reason ?? ''] ?? '这次回答没有完成。'}
@@ -139,7 +140,7 @@ function Message({ message, state, found }: { message: Item; state: State; found
     <div id={message.id} className={cn('message mt-6', mark)}>
       <Speaker id={message.agentId} name={message.author ?? ''} note={message.note} gone={gone} />
       <div className="mt-1.5 md:pl-12">
-        <Reply text={message.text} />
+        <Spoken runId={message.runId} text={message.text} />
         <div className="-ml-2 mt-1.5 flex items-center gap-1">
           {message.kind === 'partial' && <Badge className="ml-2">说到这里停下了</Badge>}
           {message.provided && message.provided.length > 0 && <Carried items={message.provided} />}
@@ -148,6 +149,11 @@ function Message({ message, state, found }: { message: Item; state: State; found
       </div>
     </div>
   )
+}
+
+/** 刚写完的回答接着显示完，其余的直接全部显示。 */
+function Spoken({ runId, text }: { runId: string | null; text: string }) {
+  return <Reply text={useReveal(runId, text, true)} />
 }
 
 function Speaker({ id, name, note, gone, status }: { id: string; name: string; note?: string | null; gone?: boolean; status?: string }) {
@@ -166,7 +172,7 @@ function Speaker({ id, name, note, gone, status }: { id: string; name: string; n
 /** 正在进行的一步：选人，或某位成员正在说。 */
 function Working({ detail }: { detail: ThreadDetail }) {
   const turn = detail.latestTurn!
-  const text = useText(turn.runId)
+  const text = useReveal(turn.runId, useText(turn.runId), false)
   if (turn.step === 'decide') {
     return <p role="status" className="mt-6 flex items-center gap-2 text-sm text-muted-foreground"><Dots />正在看谁来接话</p>
   }

@@ -356,8 +356,8 @@ export class Store {
     return {
       ...thread,
       members: this.#members(id),
-      messages: this.#all<Message & { author: string | null; refs: string | null; note: string | null }>(
-        `SELECT m.id, m.seq, m.agent_id AS agentId, m.text, m.kind, m.created_at AS createdAt, a.name AS author, r.experiences AS refs, r.note
+      messages: this.#all<Message & { author: string | null; refs: string | null; note: string | null; runId: string | null }>(
+        `SELECT m.id, m.seq, m.agent_id AS agentId, m.text, m.kind, m.created_at AS createdAt, a.name AS author, r.experiences AS refs, r.note, r.id AS runId
          FROM messages m LEFT JOIN agents a ON a.id = m.agent_id LEFT JOIN runs r ON r.id = m.run_id AND r.kind = 'reply'
          WHERE m.thread_id = ? ORDER BY m.seq`, id,
       ).map(({ refs, ...message }) => ({ ...message, provided: refs === null ? null : provided(refs) })),
