@@ -2,9 +2,8 @@ import { closeSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const SCHEMA_VERSION = 1
-
-const SCHEMA = `
+/** 第 n 项把数据库从版本 n 升到 n+1。已发布的项不再修改，新改动追加在末尾。 */
+export const MIGRATIONS = [`
 CREATE TABLE agents (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -76,7 +75,35 @@ CREATE TABLE runs (
   finished_at INTEGER,
   UNIQUE (turn_id, step)
 ) STRICT;
-`
+`, `
+ALTER TABLE agents ADD COLUMN deleted_at INTEGER;     -- 删除后仅留名字，用于历史消息署名
+ALTER TABLE threads ADD COLUMN archived_at INTEGER;
+ALTER TABLE threads ADD COLUMN new_first INTEGER NOT NULL DEFAULT 1;  -- 邀请面板是否把新成员排在前面
+ALTER TABLE turns ADD COLUMN experiences TEXT NOT NULL DEFAULT '[]';  -- JSON 数组，只存 id、版本和范围，不存正文
+
+CREATE TABLE experiences (
+  id TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  condition TEXT NOT NULL,
+  owner_id TEXT REFERENCES agents(id),        -- 空表示所有成员
+  source_thread_id TEXT REFERENCES threads(id),
+  source_message_id TEXT REFERENCES messages(id),
+  source_deleted INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  version INTEGER NOT NULL DEFAULT 1,         -- 任意改动都递增
+  created_at INTEGER NOT NULL
+) STRICT;
+
+-- 试用记录。只记 ID 和数量，不收正文，因此不随讨论或成员删除。
+CREATE TABLE trial_events (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('invited', 'sent', 'answered', 'experience_saved')),
+  thread_id TEXT,
+  agent_id TEXT,
+  data TEXT NOT NULL
+) STRICT;
+`]
 
 /**
  * 占用数据库，保证同一文件只有一个服务进程，与端口无关。
@@ -100,12 +127,14 @@ export function lockDatabase(path: string): DatabaseSync {
 
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path)
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;')
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;')
   const { user_version } = db.prepare('PRAGMA user_version').get() as { user_version: number }
-  if (user_version === 0) db.exec(`BEGIN IMMEDIATE; ${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`)
-  else if (user_version !== SCHEMA_VERSION) {
+  if (user_version > MIGRATIONS.length) {
     db.close()
-    throw new Error(`数据库版本 ${user_version} 与程序需要的 ${SCHEMA_VERSION} 不符`)
+    throw new Error(`数据库版本 ${user_version} 比程序支持的 ${MIGRATIONS.length} 新，请更新程序`)
+  }
+  for (const [index, sql] of MIGRATIONS.entries()) {
+    if (index >= user_version) db.exec(`BEGIN IMMEDIATE; ${sql} PRAGMA user_version = ${index + 1}; COMMIT;`)
   }
   return db
 }

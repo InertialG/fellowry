@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, ApiError, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
+import { api, ApiError, type Act, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
 import { clearSentDraft, setDraft, useDraft } from './drafts.ts'
+import { DeleteThread, ExperienceEditor, ProvidedList, scopeLabel } from './experiences.tsx'
 
 const REASONS: Record<string, string> = {
   user_stopped: '已停止，未发布回答。',
   background_changed: '固定背景已修改，这次回答作废。',
   members_changed: '讨论成员有变动，这次回答作废。',
   agent_changed: '该成员的工作说明或模型已修改，这次回答作废。',
+  experience_changed: '带入的经验已改动或删除，这次回答作废。',
+  thread_archived: '讨论曾被归档，这次回答作废。',
   outdated: '讨论内容已变动，这次回答作废。',
   server_restarted: '服务重启，这次回答中断。',
   timeout: '等待模型超时。',
@@ -14,8 +17,8 @@ const REASONS: Record<string, string> = {
   empty_reply: '模型返回了空内容。',
 }
 
-export function ThreadPage({ id, state, act }: {
-  id: string; state: State; act: (work: () => Promise<unknown>) => Promise<boolean>
+export function ThreadPage({ id, messageId, state, act }: {
+  id: string; /** 从经验回到来源时要定位的消息。 */ messageId?: string; state: State; act: Act
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null)
   const [missing, setMissing] = useState(false)
@@ -24,7 +27,13 @@ export function ThreadPage({ id, state, act }: {
   const [retryId, setRetryId] = useState('')
   const [chosen, setChosen] = useState('')
   const [sending, setSending] = useState(false)
-  const [preview, setPreview] = useState<Preview | string | null>(null)
+  /** key 记录预览依据的输入，只有与页面现状一致时才能发送。 */
+  const [previewed, setPreviewed] = useState<{ key: string; value: Preview | string } | null>(null)
+  /** 本次取消带入的经验。只对当前选中的成员有效，发送后清空。 */
+  const [exclusion, setExclusion] = useState<{ agentId: string; ids: readonly string[] }>({ agentId: '', ids: [] })
+  /** 正在把哪条消息保存为经验。 */
+  const [savingFrom, setSavingFrom] = useState('')
+  const [deleting, setDeleting] = useState(false)
   /** 网络中断时不知道是否已送达，同样内容再次发送须沿用同一编号。 */
   const operation = useRef({ key: '', id: '' })
 
@@ -49,20 +58,31 @@ export function ThreadPage({ id, state, act }: {
   const retryOf = unanswered && turn.id === retryId ? turn.id : undefined
   const text = draft.text.trim()
 
+  const loaded = detail !== null
   useEffect(() => {
-    setPreview(null)
+    if (loaded && messageId) document.getElementById(messageId)?.scrollIntoView({ block: 'center' })
+  }, [loaded, messageId])
+
+  const excluded = exclusion.agentId === target?.id ? exclusion.ids : []
+  const applicable = state.experiences.filter((item) => item.enabled === 1 && (item.ownerId === null || item.ownerId === target?.id))
+  const previewKey = JSON.stringify([
+    target?.id, target?.configVersion, detail?.turnVersion, detail?.messages.length, text, retryOf,
+    excluded, applicable.map((item) => [item.id, item.version]),
+  ])
+
+  useEffect(() => {
     if (!target) return
     let current = true
     const timer = setTimeout(() => {
       api<Preview>('POST', `/threads/${id}/preview`, {
-        agentId: target.id, ...(retryOf === undefined ? { text } : { retryOf }),
+        agentId: target.id, excluded: excluded.map((item) => ({ id: item })), ...(retryOf === undefined ? { text } : { retryOf }),
       }).then(
-        (value) => { if (current) setPreview(value) },
-        (cause) => { if (current) setPreview(cause instanceof ApiError ? cause.message : null) },
+        (value) => { if (current) setPreviewed({ key: previewKey, value }) },
+        (cause) => { if (current) setPreviewed(cause instanceof ApiError ? { key: previewKey, value: cause.message } : null) },
       )
     }, 200)
     return () => { current = false; clearTimeout(timer) }
-  }, [id, target?.id, target?.configVersion, detail?.turnVersion, detail?.messages.length, text, retryOf])
+  }, [id, previewKey])
 
   if (missing) return <p className="empty">找不到该讨论。</p>
   if (!detail) return <p className="empty">正在读取。</p>
@@ -70,14 +90,20 @@ export function ThreadPage({ id, state, act }: {
   const change = (work: () => Promise<unknown>) => act(async () => { await work(); await load() })
 
   // 只按已展示的预览发送，预览与页面内容不同步时等待更新。
-  const ready = typeof preview === 'object' && preview !== null && preview.agentId === target?.id &&
-    preview.turnVersion === detail.turnVersion && preview.lastSeq === detail.messages.length
+  const preview = previewed?.key === previewKey ? previewed.value : null
+  const ready = typeof preview === 'object' && preview !== null && preview.problem === null &&
+    preview.turnVersion === detail.turnVersion && preview.lastSeq === detail.messages.length &&
+    // 服务端可能已有页面还没显示的经验，等清单一致再允许发送。
+    sameItems(preview.experiences, applicable)
+  const problem = typeof preview === 'string' ? preview : preview?.problem
+  const archived = detail.archivedAt !== null
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || sending || (retryOf === undefined && !text)) return
     const input = retryOf === undefined ? { text } : { retryOf }
-    const key = JSON.stringify([preview.agentId, input])
+    const experiences = preview.experiences.filter((item) => item.selected).map(({ id: item, version }) => ({ id: item, version }))
+    const key = JSON.stringify([preview.agentId, input, experiences])
     if (operation.current.key !== key) operation.current = { key, id: crypto.randomUUID() }
     setSending(true)
     await change(async () => {
@@ -86,6 +112,7 @@ export function ThreadPage({ id, state, act }: {
           ...input, operationId: operation.current.id,
           expectedVersion: preview.turnVersion, expectedLastSeq: preview.lastSeq,
           targets: [{ agentId: preview.agentId, configVersion: preview.configVersion }],
+          experiences,
         })
       } catch (cause) {
         // 服务明确拒绝了，刷新到最新状态让用户确认后再发。
@@ -93,16 +120,23 @@ export function ThreadPage({ id, state, act }: {
         throw cause
       }
       operation.current = { key: '', id: '' }
+      setExclusion({ agentId: '', ids: [] })
       if (retryOf === undefined) clearSentDraft(id, draft)
       else setRetryId('')
     })
     setSending(false)
   }
-  const nameOf = (agentId: string) => state.agents.find((agent) => agent.id === agentId)?.name ?? '成员'
 
   return (
     <article>
       <h2>{detail.title}</h2>
+      <div className="row small">
+        <button onClick={() => change(() => api('POST', `/threads/${id}/archive`, { archived: !archived }))}>{archived ? '恢复讨论' : '归档'}</button>
+        <button onClick={() => setDeleting(true)}>删除讨论</button>
+        {archived && <span className="hint">已归档，恢复后才能继续提问。</span>}
+        {active && <span className="hint">归档会使正在生成的回答作废。</span>}
+      </div>
+      {deleting && <DeleteThread threadId={id} state={state} act={act} onClose={() => setDeleting(false)} />}
       <Background key={id} detail={detail} active={active} change={change} />
       <section aria-label="成员">
         <h3>成员</h3>
@@ -110,36 +144,47 @@ export function ThreadPage({ id, state, act }: {
           {members.map((agent) => (
             <li key={agent.id}>
               <a href={`#member/${agent.id}`}>{agent.name}</a>
-              <button aria-label={`移出 ${agent.name}`} onClick={() => change(() => api('DELETE', `/threads/${id}/members/${agent.id}`))}>移出</button>
+              {!archived && <button aria-label={`移出 ${agent.name}`} onClick={() => change(() => api('DELETE', `/threads/${id}/members/${agent.id}`))}>移出</button>}
             </li>
           ))}
         </ul>
-        <Invite detail={detail} state={state} change={change} />
+        {!archived && <Invite detail={detail} state={state} change={change} />}
         {active && <p className="hint">现在增减成员，会使正在生成的回答作废。</p>}
       </section>
 
       <section aria-label="消息" className="messages">
         {detail.messages.map((message) => (
-          <div key={message.id} className={message.agentId ? 'message' : 'message mine'}>
-            <strong>{message.agentId ? nameOf(message.agentId) : '我'}</strong>
+          <div key={message.id} id={message.id} className={`message${message.agentId ? '' : ' mine'}${message.id === messageId ? ' found' : ''}`}>
+            <strong>{message.author ?? '我'}</strong>
             <p>{message.text}</p>
+            {message.provided && <ProvidedList items={message.provided} />}
+            {savingFrom === message.id ? (
+              <ExperienceEditor state={state} act={act} text={message.text} sourceMessageId={message.id}
+                suggestedAgentId={message.agentId ?? (members.length === 1 ? members[0]!.id : '')} onClose={() => setSavingFrom('')} />
+            ) : (
+              <div className="row small">
+                <button onClick={() => setSavingFrom(message.id)}>保存经验</button>
+                {state.experiences.some((item) => item.sourceMessageId === message.id) && <span className="hint">已从这条消息保存过经验</span>}
+              </div>
+            )}
           </div>
         ))}
         {active && (
           <p role="status" className="status">
-            {nameOf(turn.targetId)}正在回答
+            {turn.targetName}正在回答
             <button onClick={() => change(() => api('POST', `/turns/${turn.id}/stop`))}>停止</button>
           </p>
         )}
         {unanswered && (
           <p role="status" className="status">
             {REASONS[turn.reason ?? ''] ?? '这次回答没有完成。'}
-            {retryOf === undefined && members.length > 0 && <button onClick={() => setRetryId(turn.id)}>重新发送上一个问题</button>}
+            {retryOf === undefined && members.length > 0 && !archived && <button onClick={() => setRetryId(turn.id)}>重新发送上一个问题</button>}
           </p>
         )}
+        {turn && turn.status !== 'done' && <ProvidedList items={turn.provided} />}
       </section>
 
-      {members.length === 0 ? <p className="hint">先邀请一位成员，再开始提问。</p> : (
+      {archived ? null : members.length === 0 ? <p className="hint">先邀请一位成员，再开始提问。</p> : (
         <form className="stack composer" onSubmit={submit}>
           {members.length > 1 && (
             <fieldset>
@@ -160,11 +205,13 @@ export function ThreadPage({ id, state, act }: {
               <p>{detail.messages.find((message) => message.id === turn?.questionId)?.text}</p>
             </div>
           )}
-          {typeof preview === 'string' && <p className="error">{preview}</p>}
+          {target && <CarryIn state={state} items={applicable} excluded={excluded} disabled={sending}
+            preview={typeof preview === 'object' ? preview : null} onChange={(ids) => setExclusion({ agentId: target.id, ids })} />}
+          {problem && <p className="error">{problem}</p>}
           {ready && (
             <p className="hint">
-              将发给{nameOf(preview.agentId)}（{preview.provider}，{preview.model}），带入
-              {preview.hasBackground ? '固定背景、' : ''}此前 {preview.historyCount} 条消息
+              将发给{target?.name}（{preview.provider}，{preview.model}），带入
+              {preview.hasBackground ? '固定背景、' : ''}此前 {preview.historyCount} 条消息、{preview.experiences.filter((item) => item.selected).length} 条经验
               {preview.omittedCount > 0 && `，最早的 ${preview.omittedCount} 条因过长未带入`}。
               目前是模拟模型，内容不会发给任何模型供应商。
             </p>
@@ -188,14 +235,47 @@ export function ThreadPage({ id, state, act }: {
   )
 }
 
-type Change = (work: () => Promise<unknown>) => Promise<boolean>
+type Change = Act
+
+const sameItems = (a: State['experiences'], b: State['experiences']) =>
+  a.length === b.length && a.every((item, index) => item.id === b[index]!.id && item.version === b[index]!.version)
+
+/** 本次带入的经验。默认全部带入，可以逐条取消或全部清空。 */
+function CarryIn({ state, items, excluded, preview, disabled, onChange }: {
+  state: State; items: State['experiences']; excluded: readonly string[]; preview: Preview | null
+  disabled: boolean; onChange: (ids: readonly string[]) => void
+}) {
+  if (items.length === 0) return <p className="hint">没有可带入的经验。</p>
+  const selected = items.filter((item) => !excluded.includes(item.id)).length
+  return (
+    <fieldset className="stack carry" disabled={disabled}>
+      <legend>
+        本次带入的经验：{selected} / {items.length} 条
+        {preview && `，约 ${preview.experienceTokens} / ${preview.experienceBudget} token`}
+      </legend>
+      {items.map((item) => (
+        <label key={item.id}>
+          <input type="checkbox" checked={!excluded.includes(item.id)}
+            onChange={(event) => onChange(event.target.checked ? excluded.filter((id) => id !== item.id) : [...excluded, item.id])} />
+          <span><strong>{scopeLabel(state, item)}</strong>：<span className="text">{item.text}</span>{item.condition && <small>适用：{item.condition}</small>}</span>
+        </label>
+      ))}
+      <div className="row small">
+        {selected > 0
+          ? <button type="button" onClick={() => onChange(items.map((item) => item.id))}>这次都不带</button>
+          : <button type="button" onClick={() => onChange([])}>全部带入</button>}
+        <span className="hint">只影响这一次。当前讨论里的消息仍会带入。</span>
+      </div>
+    </fieldset>
+  )
+}
 
 function Background({ detail, active, change }: { detail: ThreadDetail; active: boolean; change: Change }) {
   const [draft, setDraft] = useState<{ text: string; base: string; version: number } | null>(null)
   if (!draft) {
     return (
       <section aria-label="固定背景">
-        <h3>固定背景 <button onClick={() => setDraft({ text: detail.background, base: detail.background, version: detail.turnVersion })}>编辑</button></h3>
+        <h3>固定背景 {detail.archivedAt === null && <button onClick={() => setDraft({ text: detail.background, base: detail.background, version: detail.turnVersion })}>编辑</button>}</h3>
         <p className="background">{detail.background || '尚未填写。每次提问都会带上这里的内容。'}</p>
       </section>
     )
@@ -221,20 +301,26 @@ function Background({ detail, active, change }: { detail: ThreadDetail; active: 
 function Invite({ detail, state, change }: { detail: ThreadDetail; state: State; change: Change }) {
   const others = state.agents.filter((agent) => !detail.members.some((member) => member.id === agent.id))
   const invite = (body: object) => change(() => api('POST', `/threads/${detail.id}/members`, body))
+  const newcomer = (
+    <button onClick={() => invite({})}>
+      <strong>邀请新成员</strong><small>没有个人经验，自动命名</small>
+    </button>
+  )
   return (
     <div className="invite">
-      <button onClick={() => invite({})}>
-        <strong>邀请新成员</strong><small>没有过往参与，自动命名</small>
-      </button>
+      {detail.newFirst && newcomer}
       {others.map((agent) => {
         const past = state.threads.filter((thread) => thread.memberIds.includes(agent.id))
         return (
           <button key={agent.id} onClick={() => invite({ agentId: agent.id })}>
             <strong>邀请{agent.name}</strong>
-            <small>{agent.intro || (past[0] ? `参与过「${past[0].title}」` : '目前没有参与讨论')}</small>
+            {agent.intro && <small>{agent.intro}</small>}
+            <small>{past[0] ? `参与过「${past[0].title}」` : '目前没有参与讨论'}</small>
+            <small>个人经验 {state.experiences.filter((item) => item.ownerId === agent.id && item.enabled === 1).length} 条</small>
           </button>
         )
       })}
+      {!detail.newFirst && newcomer}
     </div>
   )
 }

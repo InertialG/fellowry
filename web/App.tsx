@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError, LoginExpired, type State } from './api.ts'
+import { ExperiencePage } from './experiences.tsx'
 import { MemberPage } from './MemberPage.tsx'
 import { ThreadPage } from './ThreadPage.tsx'
 
-type View = { kind: 'thread' | 'member'; id: string } | null
+type View = { kind: 'thread' | 'member'; id: string; messageId?: string } | { kind: 'experiences'; id: '' } | null
 
 /** 刷新后回到原来的页面。 */
 function viewFromHash(): View {
-  const match = /^#(thread|member)\/([\w-]+)$/.exec(location.hash)
-  return match ? { kind: match[1] as 'thread' | 'member', id: match[2]! } : null
+  if (location.hash === '#experiences') return { kind: 'experiences', id: '' }
+  const match = /^#(thread|member)\/([\w-]+)(?:\/([\w-]+))?$/.exec(location.hash)
+  return match ? { kind: match[1] as 'thread' | 'member', id: match[2]!, messageId: match[3] } : null
 }
 
 export function App() {
@@ -68,6 +70,15 @@ export function App() {
       location.hash = `thread/${thread.id}`
     })
   }
+  const archived = state.threads.filter((thread) => thread.archivedAt !== null)
+  const threadLink = (thread: State['threads'][number]) => (
+    <a key={thread.id} href={`#thread/${thread.id}`} aria-current={view?.id === thread.id ? 'page' : undefined}>
+      {thread.title}
+      {thread.workingAgentId && (
+        <small className="working">{state.agents.find((agent) => agent.id === thread.workingAgentId)?.name}正在回答</small>
+      )}
+    </a>
+  )
   const member = view?.kind === 'member' ? state.agents.find((agent) => agent.id === view.id) : undefined
 
   return (
@@ -79,14 +90,8 @@ export function App() {
           <input aria-label="新讨论的主题" placeholder="新讨论的主题" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
           <button disabled={!title.trim()}>新建</button>
         </form>
-        {state.threads.map((thread) => (
-          <a key={thread.id} href={`#thread/${thread.id}`} aria-current={view?.id === thread.id ? 'page' : undefined}>
-            {thread.title}
-            {thread.workingAgentId && (
-              <small className="working">{state.agents.find((agent) => agent.id === thread.workingAgentId)?.name}正在回答</small>
-            )}
-          </a>
-        ))}
+        {state.threads.filter((thread) => thread.archivedAt === null).map(threadLink)}
+        {archived.length > 0 && <details><summary>已归档 {archived.length} 个</summary>{archived.map(threadLink)}</details>}
         <h2>成员</h2>
         {state.agents.length === 0 && <p className="hint">在讨论里邀请后会出现在这里。</p>}
         {state.agents.map((agent) => {
@@ -98,11 +103,14 @@ export function App() {
             </a>
           )
         })}
+        <h2>积累</h2>
+        <a href="#experiences" aria-current={view?.kind === 'experiences' ? 'page' : undefined}>经验（{state.experiences.length}）</a>
       </nav>
       <main>
         {expiredNotice}
         {(error || offline) && <p role="alert" className="error">{error || '连接不上服务，正在重试。'}</p>}
-        {view?.kind === 'thread' && <ThreadPage key={view.id} id={view.id} state={state} act={act} />}
+        {view?.kind === 'thread' && <ThreadPage key={view.id} id={view.id} messageId={view.messageId} state={state} act={act} />}
+        {view?.kind === 'experiences' && <ExperiencePage state={state} act={act} />}
         {member && <MemberPage key={member.id} agent={member} state={state} act={act} />}
         {!view && <p className="empty">新建一个讨论，再邀请成员加入。</p>}
       </main>
