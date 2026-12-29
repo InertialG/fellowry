@@ -1,14 +1,15 @@
-import { ProviderError, chatOf, type Call, type Disclosure, type ModelProfile, type Provider, type ProviderFailure, type Usage } from './provider.ts'
+import { ProviderError, chatOf, failureOf, isSpoken, type Call, type Disclosure, type ModelProfile, type Provider, type Usage } from './provider.ts'
 
 export const DEEPSEEK_URL = 'https://api.deepseek.com'
 /** 单次输出的长度上限。非思考模式下全部用于正文。 */
-const MAX_OUTPUT_TOKENS: Record<Call['kind'], number> = { reply: 4096, decide: 256, reflect: 1024 }
+const MAX_OUTPUT_TOKENS: Record<Call['kind'], number> = { reply: 4096, speak: 1024, check: 400, decide: 512, reflect: 2048 }
 const CUT_OFF = '\n\n（回答达到长度上限，在此中断。需要的话可以让我接着写。）'
 
 const DISCLOSURE: Disclosure = {
-  version: '2026-12-29',
-  scope: '每次提问会发送问题、固定背景、本讨论此前的消息，成员的名字、简介和工作说明，以及带入的经验。' +
-    '有多位成员时，会另外发送一次讨论内容，用来决定谁接着说。讨论停下来后，会再发送一次讨论内容和已有经验，用来总结新的经验。',
+  version: '2026-12-29.2',
+  scope: '每次提问会发送问题、公告、记下的事实和决定、本讨论此前的消息，成员的名字、简介和工作说明，以及带入的经验。' +
+    '有多位成员时，会把讨论内容和成员参加过的另一个讨论的内容一起发送，让 TA 判断要不要主动开口；也可能再发送一次讨论内容，用来决定谁接着说。' +
+    '讨论停下来后，会再发送一次讨论内容和已有经验，用来记下要点、总结新的经验。',
   text: '其隐私政策写明：数据存放在中国境内，按提供服务所需的时间保留，没有给出固定期限；' +
     '数据可能用于改进模型，可以向其申请退出。开放平台条款没有单独说明接口内容的保留期限。请只发送非敏感内容，已发送的内容无法从这里撤回。',
   links: [
@@ -37,7 +38,7 @@ export function deepseekProvider(apiKey: string, baseUrl = DEEPSEEK_URL): Provid
           body: JSON.stringify({
             model, messages: chatOf(call), stream: true, stream_options: { include_usage: true },
             max_tokens: MAX_OUTPUT_TOKENS[call.kind], thinking: { type: 'disabled' },
-            ...(call.kind === 'reply' ? {} : { response_format: { type: 'json_object' } }),
+            ...(isSpoken(call) ? {} : { response_format: { type: 'json_object' } }),
           }),
         })
       } catch {
@@ -50,13 +51,6 @@ export function deepseekProvider(apiKey: string, baseUrl = DEEPSEEK_URL): Provid
       return read(response, onText)
     },
   }
-}
-
-function failureOf(status: number): ProviderFailure {
-  if (status === 401 || status === 403) return 'provider_auth'
-  if (status === 402) return 'provider_balance'
-  if (status === 429 || status >= 500) return 'provider_busy'
-  return 'provider_error'
 }
 
 /** 逐段读取回答。没有等到结束原因就断开的，视为失败，不把半截内容当成完整回答。 */
@@ -109,5 +103,6 @@ function usageOf(value: any): Usage | null {
   const input: unknown = value?.prompt_tokens
   const output: unknown = value?.completion_tokens
   const valid = (count: unknown): count is number => Number.isSafeInteger(count) && (count as number) >= 0
-  return valid(input) && valid(output) ? { input, output } : null
+  const cached: unknown = value?.prompt_cache_hit_tokens
+  return valid(input) && valid(output) ? { input, output, ...(valid(cached) ? { cached } : {}) } : null
 }

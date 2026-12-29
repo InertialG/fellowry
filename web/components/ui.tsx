@@ -4,7 +4,7 @@ import { X } from 'lucide-react'
 import { Dialog as RadixDialog, DropdownMenu, Popover as RadixPopover, Slot } from 'radix-ui'
 import { forwardRef, type ComponentProps, type ReactNode } from 'react'
 import { twMerge } from 'tailwind-merge'
-import { ROLES } from '../roles.ts'
+import { ROLES } from '../../core/roles.ts'
 
 export const cn = (...values: ClassValue[]) => twMerge(clsx(values))
 

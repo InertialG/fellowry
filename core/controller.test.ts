@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { accept, next, type Action, type Turn } from './controller.ts'
+import { accept, next, settle, type Turn } from './controller.ts'
 
 const base: Turn = { mode: 'answer', candidates: ['a', 'b'], replies: 0, decisions: 0, last: { kind: 'start' } }
 
@@ -14,7 +14,9 @@ test('未指定成员或指定了讨论外的成员时不发请求', () => {
   assert.deepEqual(next({ ...base, target: 'x' }), { do: 'wait', reason: 'invalid_target' })
 })
 
-/** 用固定的决策输出回放一整轮，返回实际发生的步骤。 */
+const scores = (a: number, b = 0) => ({ scores: { a: { score: a, text: '请继续' }, b: { score: b, text: '' } } })
+
+/** 用固定的打分结果回放一整轮，返回实际发生的步骤。 */
 function replay(outputs: unknown[]) {
   const turn: Turn = { ...base, mode: 'auto' }
   const trace: string[] = []
@@ -27,37 +29,59 @@ function replay(outputs: unknown[]) {
       turn.last = { kind: 'reply' }
       continue
     }
-    const result = accept(outputs[Math.min(turn.decisions, outputs.length - 1)], turn)
+    const verdict = accept(outputs[Math.min(turn.decisions, outputs.length - 1)], turn.candidates)
     turn.decisions++
-    if (!result.ok) return [...trace, result.error]
-    turn.last = { kind: 'decision', action: result.action }
+    if (!verdict) return [...trace, 'malformed']
+    turn.last = { kind: 'decision', action: settle(verdict, turn.replies) }
   }
 }
 
-const pick = (id: string): Action => ({ action: 'agent', id, text: '请继续' })
-
-test('自动模式：两人发言后向用户提问', () => {
-  assert.deepEqual(replay([pick('a'), pick('b'), { action: 'user', text: '比较哪个时间段？' }]), ['a', 'b', 'asked_user'])
+test('自动模式：第一位只比高低，之后分数够高才再请人', () => {
+  assert.deepEqual(replay([scores(1, 0), scores(0, 3), scores(2, 2)]), ['a', 'b', 'stopped'])
 })
 
-test('自动模式：首轮可以直接结束', () => {
-  assert.deepEqual(replay([{ action: 'stop', text: '问题已答完' }]), ['stopped'])
+test('自动模式：缺用户的信息时停下来问；只会打分的模型写不出问题，就请成员来问', () => {
+  assert.deepEqual(replay([{ ...scores(3), question: '比较哪个时间段？' }]), ['asked_user'])
+  assert.deepEqual(replay([{ ...scores(1, 3), ask: 0.9 }]), ['b', 'stopped'])
+  assert.deepEqual(replay([{ ...scores(3), ask: 0.3 }, scores(0)]), ['a', 'stopped'])
 })
 
 test('自动模式：第三条回复后直接收尾，不再请求决策', () => {
-  assert.deepEqual(replay([pick('a')]), ['a', 'a', 'a', 'budget'])
+  assert.deepEqual(replay([scores(4)]), ['a', 'a', 'a', 'budget'])
   assert.deepEqual(next({ ...base, mode: 'auto', replies: 3, decisions: 3, last: { kind: 'reply' } }), { do: 'wait', reason: 'budget' })
+})
+
+const stop: Turn['last'] = { kind: 'decision', action: { action: 'stop', text: '' } }
+const auto: Turn = { ...base, mode: 'auto', replies: 1, decisions: 2 }
+
+test('会控说可以结束时，举手的成员仍然能说；还有人没判断完就先等', () => {
+  assert.deepEqual(next({ ...auto, last: stop, hands: ['b'] }), { do: 'reply', agentId: 'b' })
+  assert.deepEqual(next({ ...auto, last: stop, thinking: ['b'] }), { do: 'hold' })
+  assert.deepEqual(next({ ...auto, last: stop }), { do: 'wait', reason: 'stopped' })
+  // 刚有人说完，有人举手就直接轮到 TA，省一次打分。
+  assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, hands: ['x', 'b'] }), { do: 'reply', agentId: 'b' })
+  assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, thinking: ['b'] }), { do: 'decide' })
+})
+
+test('会控选中的成员还在判断时先等 TA，否则会漏掉 TA 知道的事', () => {
+  const last: Turn['last'] = { kind: 'decision', action: { action: 'agent', id: 'b', text: '' } }
+  assert.deepEqual(next({ ...auto, last, thinking: ['b'] }), { do: 'hold' })
+  assert.deepEqual(next({ ...auto, last, thinking: ['a'] }), { do: 'reply', agentId: 'b' })
+})
+
+test('举手也受发言次数限制', () => {
+  assert.deepEqual(next({ ...auto, replies: 3, last: { kind: 'reply' }, hands: ['b'] }), { do: 'wait', reason: 'budget' })
 })
 
 test('决策次数用尽后不再请求决策', () => {
   assert.deepEqual(next({ ...base, mode: 'auto', decisions: 4, last: { kind: 'reply' } }), { do: 'wait', reason: 'budget' })
 })
 
-test('拒绝越界成员和不合格式的决策输出', () => {
-  assert.deepEqual(accept(pick('x'), base), { ok: false, error: 'not_a_candidate' })
+test('拒绝不合格式的打分', () => {
   for (const raw of [
-    null, 'stop', [], {}, { action: 'stop' }, { action: 'stop', text: '  ' }, { action: 'invite', text: 'x' },
-    { action: 'agent', text: '缺 ID' }, { action: 'agent', id: 1, text: 'x' }, { action: 'stop', text: 'x', id: 'a' },
-    { action: 'user', text: '长'.repeat(501) },
-  ]) assert.deepEqual(accept(raw, base), { ok: false, error: 'malformed' })
+    null, 'stop', [], {}, { scores: [] }, { scores: { a: { score: 3 } } }, { scores: { a: { score: 5 }, b: { score: 0 } } },
+    { scores: { a: { score: '3' }, b: { score: 0 } } }, { ...scores(3), ask: 2 }, { ...scores(3), ask: null },
+  ]) assert.equal(accept(raw, base.candidates), undefined)
+  // 多出来的候选直接忽略。
+  assert.deepEqual(accept({ scores: { a: { score: 4 }, b: { score: 0 }, x: { score: 4 } } }, base.candidates)!.scores.map((item) => item.id), ['a', 'b'])
 })

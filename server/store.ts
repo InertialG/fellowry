@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { accept, next, MAX_REPLIES, type Action, type Turn as Progress } from '../core/controller.ts'
-import { acceptLearned, type ReflectRequest } from '../core/reflect.ts'
-import type { Line } from '../core/request.ts'
-import { selectExperiences } from '../core/select.ts'
+import { accept, next, settle, MAX_REPLIES, type Action, type Turn as Progress } from '../core/controller.ts'
+import { acceptRaise, toRecall, type CheckRequest, type Visit } from '../core/raise.ts'
+import { acceptLearned, acceptNotes, type NoteKind, type ReflectRequest } from '../core/reflect.ts'
+import { toChat, toMessage, type ChatMessage, type Line, type ModelRequest } from '../core/request.ts'
+import { grams, overlap, selectExperiences } from '../core/select.ts'
 import { estimateTokens, parseJson, recent } from '../core/text.ts'
+import { ROLES } from '../core/roles.ts'
+import { DEMO_SOURCES, DEMO_THREAD, type DemoThread } from './demo.ts'
 import { SIMULATED_MODELS, type Call, type ModelProfile, type ModelResult, type ProviderFailure, type Usage } from './provider.ts'
 
 /** 各项输入的上限（估算 token）。固定背景、工作说明和问题的长度由接口限制，总是完整带入；历史从最近的往前取。 */
@@ -18,6 +21,17 @@ const HOPELESS = ['provider_auth', 'provider_balance', 'content_filtered']
 const NOT_REFLECTING = `NOT EXISTS (SELECT 1 FROM reflections WHERE thread_id = threads.id AND status = 'running')`
 /** 一次带入的经验合计上限。放不下时优先带与问题相关的。 */
 export const EXPERIENCE_BUDGET = 2000
+/** 成员离开后错过的内容超过这么多，就不再逐条给，改为要点加最近几条。 */
+const CATCHUP_BUDGET = 3000
+/** 判断要不要举手时，除自己上次的上下文外，各处最多再带这么多。 */
+const VISIT_BUDGET = 2000
+const LATER_BUDGET = 4000
+const RECALL_BUDGET = 3000
+/** 供应商的缓存大约保留几小时，隔得更久就不指望命中。 */
+const WARM_MS = 2 * 60 * 60_000
+/** 每次提问最多请几位成员判断要不要举手。 */
+export const MAX_CHECKS = 4
+
 /** 讨论安静这么久，就当作告一段落。 */
 const QUIET_MS = 90_000
 
@@ -37,7 +51,19 @@ export type Agent = {
   id: string; name: string; intro: string; instructions: string
   modelId: string; version: number; configVersion: number
 }
-export type Thread = { id: string; title: string; background: string; turnVersion: number; archivedAt: number | null }
+export type Thread = {
+  id: string; title: string; background: string; turnVersion: number; archivedAt: number | null
+  /** 这个讨论里的事不带到别处。 */
+  sealed: number
+  demo: number
+}
+/** 讨论的公共状态里的一条。confirmed 表示用户写下或确认过。 */
+export type Note = { id: string; kind: NoteKind; text: string; confirmed: number; sourceMessageId: string | null; createdAt: number }
+/** 一次提问里，某位成员为什么说或没说。score 是会控的打分，check 是 TA 自己的判断，没有则为空。 */
+export type FloorEntry = {
+  agentId: string; name: string; spoke: boolean; score: number | null
+  check: { status: 'raised' | 'quiet' | 'failed' | 'stale'; point: string; sourceThreadId: string | null; input: number | null; cached: number | null } | null
+}
 export type Experience = {
   id: string; text: string; condition: string
   /** 空表示所有成员。 */
@@ -87,7 +113,8 @@ export type Reflection = {
 export type PublishOutcome = 'published' | 'duplicate' | 'stale'
 
 const AGENT = 'id, name, intro, instructions, model_id AS modelId, version, config_version AS configVersion'
-const THREAD = 'id, title, background, turn_version AS turnVersion, archived_at AS archivedAt'
+const THREAD = 'id, title, background, turn_version AS turnVersion, archived_at AS archivedAt, sealed, demo'
+const NOTE = 'id, kind, text, confirmed, source_message_id AS sourceMessageId, created_at AS createdAt'
 const EXPERIENCE = `id, text, condition, owner_id AS ownerId, source_thread_id AS sourceThreadId,
   source_message_id AS sourceMessageId, source_deleted AS sourceDeleted, enabled, version,
   origin, reflection_id AS reflectionId, replaced_by AS replacedBy, created_at AS createdAt,
@@ -100,12 +127,19 @@ const TURN = `SELECT t.id, t.thread_id AS threadId, t.mode, t.question_id AS que
 type RunRow = {
   id: string; status: string; kind: 'reply' | 'decide'; agentId: string; configVersion: number; model: string; note: string
   turnId: string; threadId: string; turnVersion: number; turnStatus: string
-  questionId: string; experiences: string; replies: number; decisions: number
+  questionId: string; experiences: string; replies: number; decisions: number; checkId: string | null
 }
+type CheckRow = {
+  id: string; turnId: string; agentId: string; configVersion: number; sourceId: string | null; status: string; model: string; point: string; experiences: string
+  threadId: string; questionId: string; turnStatus: string; excluded: string
+}
+type Branch = { base: ChatMessage[]; refs: StoredRef[] }
+/** 会控的结论，存在 runs.outcome。 */
+type Outcome = { scores: { agentId: string; score: number }[]; action: Action }
 type Material = {
-  request: ReflectRequest; owners: Map<string, string | null>; sources: Map<string, string>; known: Map<string, ExperienceRef>
+  request: ReflectRequest; owners: Map<string, string | null>; sources: Map<string, string>; known: Map<string, ExperienceRef>; notes: Map<string, string>
   /** 实际送去总结的最后一条消息，以及后面是否还有没装下的。 */
-  upto: number; more: boolean
+  after: number; upto: number; more: boolean
 }
 type Spoken = Message & { author: string | null; turnId: string | null }
 
@@ -116,16 +150,19 @@ export class Store {
   /** 当前可用的模型，第一个是新成员的默认选择。 */
   readonly models: readonly ModelProfile[]
   readonly #quietMs: number
+  /** 专门用来打分的决策模型。为空时用成员所在供应商的模型。 */
+  readonly #decider: ModelProfile | null
   /** 正在生成的正文，只在内存里。停下时保留用户已经看到的部分，其他原因作废时丢弃。 */
   readonly #drafts = new Map<string, string>()
   /** 正在进行的选人用到的候选，按代号顺序。期间候选可能变化，因此以发出时的为准。 */
   readonly #offered = new Map<string, string[]>()
   /** 正在进行的总结用到的代号对照。成员和经验可能在总结期间变化，因此以开始时的为准。 */
   readonly #materials = new Map<string, Material>()
-  constructor(db: DatabaseSync, models: readonly ModelProfile[] = SIMULATED_MODELS, quietMs = QUIET_MS) {
+  constructor(db: DatabaseSync, models: readonly ModelProfile[] = SIMULATED_MODELS, quietMs = QUIET_MS, decider: ModelProfile | null = null) {
     this.#db = db
     this.models = models
     this.#quietMs = quietMs
+    this.#decider = decider
   }
 
   #all<T>(sql: string, ...params: SQLInputValue[]): T[] {
@@ -217,6 +254,7 @@ export class Store {
            WHERE t.status = 'active' AND r.status IN ('queued', 'running') AND r.agent_id = ?`, id,
         )
         for (const { threadId } of active) this.#advance(threadId, 'superseded', 'agent_changed')
+        this.#dropOutdatedRuns()
       }
       return this.agent(id)
     })
@@ -234,6 +272,7 @@ export class Store {
       this.#run('DELETE FROM memberships WHERE agent_id = ?', id)
       for (const { threadId } of joined) this.#advance(threadId, 'superseded', 'members_changed')
       this.#run('DELETE FROM experiences WHERE owner_id = ?', id)
+      this.#run(`UPDATE checks SET point = '' WHERE agent_id = ?`, id)
       this.#run(`UPDATE agents SET deleted_at = ?, intro = '', instructions = '' WHERE id = ?`, Date.now(), id)
     })
     this.#purge()
@@ -327,8 +366,8 @@ export class Store {
     const members = this.#all<{ threadId: string; agentId: string }>(
       'SELECT thread_id AS threadId, agent_id AS agentId FROM memberships ORDER BY joined_at, rowid',
     )
-    return this.#all<{ id: string; title: string; archivedAt: number | null; working: number; workingAgentId: string | null; lastAt: number }>(
-      `SELECT h.id, h.title, h.archived_at AS archivedAt, t.id IS NOT NULL AS working,
+    return this.#all<{ id: string; title: string; archivedAt: number | null; working: number; workingAgentId: string | null; lastAt: number; demo: number }>(
+      `SELECT h.id, h.title, h.demo, h.archived_at AS archivedAt, t.id IS NOT NULL AS working,
          (SELECT r.agent_id FROM runs r WHERE r.turn_id = t.id AND r.kind = 'reply' AND r.status IN ('queued', 'running')) AS workingAgentId,
          max(h.created_at, coalesce((SELECT max(created_at) FROM messages WHERE thread_id = h.id), 0)) AS lastAt
        FROM threads h LEFT JOIN turns t ON t.thread_id = h.id AND t.status = 'active' ORDER BY lastAt DESC, h.rowid DESC`,
@@ -356,9 +395,23 @@ export class Store {
     return {
       ...thread,
       members: this.#members(id),
-      messages: this.#all<Message & { author: string | null; refs: string | null; note: string | null; runId: string | null }>(
-        `SELECT m.id, m.seq, m.agent_id AS agentId, m.text, m.kind, m.created_at AS createdAt, a.name AS author, r.experiences AS refs, r.note, r.id AS runId
+      notes: this.#notes(id),
+      floors: this.#floors(id),
+      /** 成员开口或沉默时依据过的讨论。示例里另外给出工程师知情的那个，便于对照。 */
+      sources: this.#all<{ id: string; title: string }>(
+        `SELECT DISTINCT h.id, h.title FROM threads h WHERE h.id IN (SELECT c.source_thread_id FROM checks c JOIN turns t ON t.id = c.turn_id WHERE t.thread_id = ?)
+         OR (? = 1 AND h.demo = 1 AND h.title = ?) ORDER BY h.title = ? DESC, h.rowid DESC`, id, thread.demo, DEMO_SOURCES[0]!.title, DEMO_SOURCES[0]!.title,
+      ),
+      /** 正在判断要不要开口的成员名字。 */
+      thinking: this.#all<{ name: string }>(
+        `SELECT a.name FROM checks c JOIN turns t ON t.id = c.turn_id JOIN agents a ON a.id = c.agent_id
+         WHERE t.thread_id = ? AND t.status = 'active' AND c.status IN ('queued', 'running') ORDER BY c.rowid`, id,
+      ).map((item) => item.name),
+      messages: this.#all<Message & { author: string | null; refs: string | null; note: string | null; runId: string | null; raised: number; becauseId: string | null; because: string | null }>(
+        `SELECT m.id, m.seq, m.agent_id AS agentId, m.text, m.kind, m.created_at AS createdAt, a.name AS author, r.experiences AS refs, r.note, r.id AS runId,
+         c.id IS NOT NULL AS raised, h.id AS becauseId, h.title AS because
          FROM messages m LEFT JOIN agents a ON a.id = m.agent_id LEFT JOIN runs r ON r.id = m.run_id AND r.kind = 'reply'
+         LEFT JOIN checks c ON c.id = r.check_id LEFT JOIN threads h ON h.id = c.source_thread_id
          WHERE m.thread_id = ? ORDER BY m.seq`, id,
       ).map(({ refs, ...message }) => ({ ...message, provided: refs === null ? null : provided(refs) })),
       latestTurn: this.#latestTurn(id) ?? null,
@@ -382,6 +435,26 @@ export class Store {
     })
   }
 
+  /** 建一组示例讨论，返回要打开的那个。同名的现有成员会直接参加，其余新建。 */
+  createDemo(): Thread {
+    return this.#tx(() => {
+      const main = this.models[0]!
+      const create = (demo: DemoThread) => {
+        const id = randomUUID()
+        const at = Date.now()
+        this.#run('INSERT INTO threads (id, title, background, demo, created_at) VALUES (?, ?, ?, 1, ?)', id, demo.title, demo.background, at)
+        const members = new Map(demo.members.map((name) => {
+          const known = this.listAgents().find((agent) => agent.name === name && this.models.some((model) => model.id === agent.modelId && model.provider === main.provider))
+          return [name, this.#join(id, known ? { agentId: known.id } : ROLES.find((role) => role.name === name)!).id]
+        }))
+        for (const { by, text } of demo.lines) this.#insertMessage(id, text, by === null ? null : members.get(by)!, null)
+        return this.thread(id)
+      }
+      DEMO_SOURCES.forEach(create)
+      return create(DEMO_THREAD)
+    })
+  }
+
   /** 改标题不影响正在进行的回答。 */
   renameThread(id: string, title: string): Thread {
     this.#openThread(id)
@@ -396,7 +469,66 @@ export class Store {
       if (input.background !== thread.background) {
         this.#run('UPDATE threads SET background = ? WHERE id = ?', input.background, id)
         this.#advance(id, 'superseded', 'background_changed')
+        // 别处正依据这个讨论作的判断，可能用到了旧公告。
+        this.#dropOutdatedRuns(id)
       }
+      return this.thread(id)
+    })
+  }
+
+  /** 用户写下的事实或决定，所有成员每次都会看到。 */
+  addNote(threadId: string, text: string): Note {
+    return this.#tx(() => {
+      this.#openThread(threadId)
+      const id = randomUUID()
+      this.#run(`INSERT INTO notes (id, thread_id, kind, text, confirmed, created_at) VALUES (?, ?, 'decision', ?, 1, ?)`, id, threadId, text, Date.now())
+      this.#advance(threadId, 'superseded', 'background_changed')
+      // 新写下的事实可能推翻别处正依据的旧说法。
+      this.#dropOutdatedRuns(threadId)
+      return this.#note(id).note
+    })
+  }
+
+  confirmNote(id: string): Note {
+    return this.#tx(() => {
+      const { note, threadId } = this.#note(id)
+      this.#openThread(threadId)
+      if (note.confirmed) return note
+      this.#run('UPDATE notes SET confirmed = 1 WHERE id = ?', id)
+      this.#advance(threadId, 'superseded', 'background_changed')
+      return this.#note(id).note
+    })
+  }
+
+  deleteNote(id: string): void {
+    this.#tx(() => {
+      const { threadId } = this.#note(id)
+      this.#openThread(threadId)
+      this.#run('DELETE FROM notes WHERE id = ?', id)
+      this.#advance(threadId, 'superseded', 'background_changed')
+      // 别处正依据这个讨论作的判断，可能用到了删掉的这条。
+      this.#dropOutdatedRuns(threadId)
+    })
+    this.#purge()
+  }
+
+  #note(id: string): { note: Note; threadId: string } {
+    const row = this.#get<Note & { threadId: string }>(`SELECT ${NOTE}, thread_id AS threadId FROM notes WHERE id = ?`, id)
+    if (!row) throw new AppError(404, 'note_not_found', '这一条已被删除')
+    const { threadId, ...note } = row
+    return { note, threadId }
+  }
+
+  #notes(threadId: string): Note[] {
+    return this.#all(`SELECT ${NOTE} FROM notes WHERE thread_id = ? AND replaced_by IS NULL ORDER BY created_at, rowid`, threadId)
+  }
+
+  /** 设为不外传后，成员在别处不会再依据这个讨论开口，正在进行的也立即作废。 */
+  setSealed(id: string, sealed: boolean): Thread {
+    return this.#tx(() => {
+      this.thread(id)
+      this.#run('UPDATE threads SET sealed = ? WHERE id = ?', Number(sealed), id)
+      if (sealed) this.#dropOutdatedRuns()
       return this.thread(id)
     })
   }
@@ -430,8 +562,10 @@ export class Store {
           )
         } else this.#run('DELETE FROM experiences WHERE id = ?', experienceId)
       }
-      this.#run('DELETE FROM runs WHERE turn_id IN (SELECT id FROM turns WHERE thread_id = ?)', id)
-      for (const table of ['turns', 'messages', 'memberships', 'reflections']) this.#run(`DELETE FROM ${table} WHERE thread_id = ?`, id)
+      for (const table of ['runs', 'checks']) this.#run(`DELETE FROM ${table} WHERE turn_id IN (SELECT id FROM turns WHERE thread_id = ?)`, id)
+      // 别处依据这个讨论作出的判断，不留下内容。
+      this.#run(`UPDATE checks SET source_thread_id = NULL, point = '' WHERE source_thread_id = ?`, id)
+      for (const table of ['turns', 'notes', 'messages', 'memberships', 'reflections']) this.#run(`DELETE FROM ${table} WHERE thread_id = ?`, id)
       this.#run('DELETE FROM threads WHERE id = ?', id)
       this.#dropOutdatedRuns()
     })
@@ -495,7 +629,8 @@ export class Store {
       const speakers = mode === 'auto' && usable.length > 0 ? usable
         : [request.targetId === undefined ? members[0]! : this.#member(threadId, request.targetId)]
       // 自动接话时谁都可能发言，因此每一位的供应商都要确认过。
-      for (const agent of speakers) this.#checkConsent(agent)
+      for (const agent of speakers) this.#checkConsent(this.#model(agent.modelId))
+      if (mode === 'auto' && this.#decider) this.#checkConsent(this.#decider)
       const first = speakers[0]!
 
       const questionId = request.retryOf === undefined ? undefined : this.#retryQuestion(threadId, request.retryOf)
@@ -509,6 +644,7 @@ export class Store {
         id, threadId, request.operationId, version, mode, first.id, first.configVersion,
         questionId ?? this.#insertMessage(threadId, request.text!, null, null), request.retryOf ?? null, JSON.stringify(request.excluded), Date.now(),
       )
+      if (mode === 'auto') this.#planChecks(id, threadId, usable)
       this.#schedule(id, { kind: 'start' })
       return this.turn(id)
     })
@@ -549,23 +685,25 @@ export class Store {
 
   /** 记下用户同意把内容发给该供应商。disclosure 是用户看到的说明版本。 */
   consent(provider: string, disclosure: string): void {
-    if (!this.models.some((item) => item.provider === provider && item.disclosure?.version === disclosure)) {
+    if (![...this.models, ...(this.#decider ? [this.#decider] : [])].some((item) => item.provider === provider && item.disclosure?.version === disclosure)) {
       throw new AppError(409, 'disclosure_changed', '供应商说明已更新，请查看后再确认')
     }
     this.#run('INSERT OR IGNORE INTO provider_consents (provider, disclosure, at) VALUES (?, ?, ?)', provider, disclosure, Date.now())
   }
 
   /** 首次发给一家供应商前须由用户确认，把说明随错误一起返回给页面展示。 */
-  #checkConsent(agent: Agent): void {
-    const { provider, disclosure } = this.#model(agent.modelId)
-    if (disclosure === null || this.#consented(agent)) return
+  #checkConsent({ provider, disclosure }: ModelProfile): void {
+    if (disclosure === null || this.#agreed(provider, disclosure.version)) return
     throw new AppError(409, 'consent_required', `首次使用 ${provider} 前请先确认`, { provider, disclosure })
   }
 
   #consented(agent: Agent): boolean {
     const { provider, disclosure } = this.#model(agent.modelId)
-    return disclosure === null ||
-      this.#get('SELECT 1 FROM provider_consents WHERE provider = ? AND disclosure = ?', provider, disclosure.version) !== undefined
+    return disclosure === null || this.#agreed(provider, disclosure.version)
+  }
+
+  #agreed(provider: string, version: string): boolean {
+    return this.#get('SELECT 1 FROM provider_consents WHERE provider = ? AND disclosure = ?', provider, version) !== undefined
   }
 
   /** 模型仍可用。去掉密钥后，原来的成员会暂时不能发言。 */
@@ -609,24 +747,40 @@ export class Store {
       this.#run(`UPDATE runs SET status = 'running', started_at = ? WHERE id = ?`, Date.now(), runId)
       const column = run.kind === 'reply' ? 'replies' : 'decisions'
       this.#run(`UPDATE turns SET ${column} = ${column} + 1 WHERE id = ?`, run.turnId)
-      return { model: run.model, call: run.kind === 'reply' ? this.#replyCall(run) : this.#decideCall(run) }
+      return { model: run.model, call: run.kind === 'decide' ? this.#decideCall(run) : run.checkId === null ? { kind: 'reply', request: this.#replyRequest(run) } : this.#speakCall(run, run.checkId) }
     })
   }
 
-  #replyCall(run: RunRow): Call {
+  /** 一次回答的材料。只取这次回答之前的内容，因此之后也能还原，用来接着同一段上下文往下问。 */
+  #replyRequest(run: Pick<RunRow, 'id' | 'agentId' | 'threadId' | 'turnId' | 'questionId' | 'note'>, refs?: readonly StoredRef[], before = Infinity): ModelRequest {
     const agent = this.agent(run.agentId)
-    const { question, history, replies } = this.#conversation(run)
+    const { question, history, replies } = this.#conversation(run, before)
     const line = (item: Spoken): Line => ({ ...lineOf(item), own: item.agentId === agent.id })
+    const notes = this.#notes(run.threadId)
+    const { shown, missed } = this.#seen(run.threadId, agent.id, recent(history, HISTORY_BUDGET), history.length)
+    const experiences = refs ?? JSON.parse(this.#get<{ refs: string }>('SELECT experiences AS refs FROM runs WHERE id = ?', run.id)!.refs) as StoredRef[]
     return {
-      kind: 'reply',
-      request: {
-        agentName: agent.name, intro: agent.intro, instructions: agent.instructions,
-        others: this.#members(run.threadId).filter((item) => item.id !== agent.id).map(({ name, intro }) => ({ name, intro })),
-        background: this.thread(run.threadId).background,
-        experiences: (JSON.parse(run.experiences) as StoredRef[]).map((ref) => experienceText(this.experience(ref.id))),
-        history: recent(history, HISTORY_BUDGET).map(line), question: question.text, replies: replies.map(line), handoff: run.note,
-      },
+      agentName: agent.name, intro: agent.intro, instructions: agent.instructions,
+      others: this.#members(run.threadId).filter((item) => item.id !== agent.id).map(({ name, intro }) => ({ name, intro })),
+      background: this.thread(run.threadId).background,
+      confirmed: notes.filter((item) => item.confirmed).map((item) => item.text),
+      catchup: missed > 0 ? { missed, notes: notes.map(noteText) } : null,
+      experiences: experiences.map((ref) => experienceText(this.experience(ref.id))),
+      history: shown.map(line), question: question.text, replies: replies.map(line), handoff: run.note,
     }
+  }
+
+  /**
+   * 成员不必看到全部发言。上次开口后错过太多时，中间已记成要点的部分不再逐条给。
+   * 还没记成要点的始终保留原文，不会有内容既没给原文也没给要点。
+   */
+  #seen(threadId: string, agentId: string, history: Spoken[], total: number): { shown: Spoken[]; missed: number } {
+    const { noted } = this.#get<{ noted: number }>('SELECT noted_seq AS noted FROM threads WHERE id = ?', threadId)!
+    const away = history.slice(history.findLastIndex((item) => item.agentId === agentId) + 1)
+    if (noted === 0 || away.reduce((sum, item) => sum + estimateTokens(item.text), 0) <= CATCHUP_BUDGET) return { shown: history, missed: 0 }
+    const first = Math.min(recent(away, CATCHUP_BUDGET)[0]!.seq, noted + 1)
+    const shown = history.filter((item) => item.seq >= first)
+    return { shown, missed: total - shown.length }
   }
 
   #decideCall(run: RunRow): Call {
@@ -637,7 +791,7 @@ export class Store {
       kind: 'decide',
       request: {
         candidates: candidates.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })),
-        background: this.thread(run.threadId).background,
+        background: this.thread(run.threadId).background, notes: this.#notes(run.threadId).map(noteText),
         history: recent(history, DECIDE_BUDGET).map(lineOf), question: question.text, replies: replies.map(lineOf),
         remaining: MAX_REPLIES - run.replies,
       },
@@ -645,13 +799,13 @@ export class Store {
   }
 
   /** 问题、它之前的发言，以及这一轮已有的回答。重发时，上次没完成的部分不算在内。 */
-  #conversation(run: RunRow): { question: Spoken; history: Spoken[]; replies: Spoken[] } {
+  #conversation(run: { threadId: string; turnId: string; questionId: string }, before = Infinity): { question: Spoken; history: Spoken[]; replies: Spoken[] } {
     const all = this.#spoken(run.threadId)
     const question = all.find((item) => item.id === run.questionId)!
     return {
       question,
       history: all.filter((item) => item.seq < question.seq),
-      replies: all.filter((item) => item.turnId === run.turnId && item.kind === 'chat'),
+      replies: all.filter((item) => item.turnId === run.turnId && item.kind === 'chat' && item.seq < before),
     }
   }
 
@@ -669,6 +823,198 @@ export class Store {
       `SELECT agent_id AS agentId FROM runs WHERE turn_id = ? AND kind = 'reply' AND status = 'done' ORDER BY step DESC LIMIT 1`, run.turnId,
     )?.agentId
     return this.#members(run.threadId).filter((agent) => agent.id !== last && this.#available(agent) && this.#consented(agent))
+  }
+
+  // ---- 举手 ----
+
+  /**
+   * 会控开始打分的同时，请在别处有相关经历的成员各自判断要不要开口。
+   * 在别处没说过话的，知道的不比会控多，不必问。上下文还热的一定问，凉了的只在字面相关时才问。
+   */
+  #planChecks(turnId: string, threadId: string, members: readonly Agent[]): void {
+    const { title, background, demo } = this.thread(threadId)
+    const spoken = this.#spoken(threadId)
+    const words = grams([title, background, ...spoken.slice(-6).map((item) => item.text)].join('\n'))
+    const planned = members.flatMap((agent) => {
+      const sources = this.#all<{ id: string; title: string; background: string }>(
+        `SELECT id, title, background FROM threads h WHERE id <> ? AND sealed = 0 AND demo = ?
+         AND EXISTS (SELECT 1 FROM messages WHERE thread_id = h.id AND agent_id = ?)`, threadId, demo, agent.id,
+      ).map((source) => {
+        const said = recent(this.#spoken(source.id), LATER_BUDGET)
+        const text = [source.title, source.background, ...this.#notes(source.id).map((item) => item.text), ...said.map((item) => item.text)].join('\n')
+        return { agent, sourceId: source.id, warm: this.#warmRun(agent, source.id) !== undefined, ...overlap(words, text) }
+      }).filter((item) => item.warm || item.shared >= 2)
+      return sources.toSorted((a, b) => b.score - a.score).slice(0, 1)
+    })
+    for (const { agent, sourceId, warm } of planned.toSorted((a, b) => b.score - a.score).slice(0, MAX_CHECKS)) {
+      this.#run(
+        `INSERT INTO checks (id, turn_id, agent_id, config_version, source_thread_id, warm, model, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued')`,
+        randomUUID(), turnId, agent.id, agent.configVersion, sourceId, Number(warm), this.#model(agent.modelId).model,
+      )
+    }
+  }
+
+  /** 这位成员不久前在那个讨论里的最近一次回答。接着它往下写，供应商多半还留着缓存。 */
+  #warmRun(agent: Agent, threadId: string) {
+    const run = this.#get<{ id: string; turnId: string; questionId: string; note: string; experiences: string; model: string; at: number; seq: number; text: string }>(
+      `SELECT r.id, r.turn_id AS turnId, t.question_id AS questionId, r.note, r.experiences, r.model, r.finished_at AS at, m.seq, m.text
+       FROM runs r JOIN turns t ON t.id = r.turn_id JOIN messages m ON m.run_id = r.id
+       WHERE t.thread_id = ? AND r.agent_id = ? AND r.kind = 'reply' AND r.status = 'done' AND r.check_id IS NULL ORDER BY m.seq DESC LIMIT 1`, threadId, agent.id,
+    )
+    return run && run.at > Date.now() - WARM_MS && run.model === this.models.find((item) => item.id === agent.modelId)?.model ? run : undefined
+  }
+
+  /** 成员在另一个讨论里的上下文。改过、删过或本次取消的经验不再带上，宁可不命中缓存。 */
+  #branch(agent: Agent, sourceId: string, excluded: readonly string[]): Branch {
+    const run = this.#warmRun(agent, sourceId)
+    const all = this.#spoken(sourceId)
+    const line = (item: Spoken): Line => ({ ...lineOf(item), own: item.agentId === agent.id })
+    if (!run) {
+      const { title, background } = this.thread(sourceId)
+      return {
+        refs: [],
+        base: toRecall({ name: agent.name, intro: agent.intro, instructions: agent.instructions, title, background, notes: this.#notes(sourceId).map(noteText), recent: recent(all, RECALL_BUDGET).map(line) }),
+      }
+    }
+    const refs = (JSON.parse(run.experiences) as StoredRef[]).filter((ref) => !excluded.includes(ref.id) && this.#experienceHolds(ref, agent.id))
+    const request = this.#replyRequest({ ...run, agentId: agent.id, threadId: sourceId }, refs, run.seq)
+    const later = all.filter((item) => item.seq > run.seq)
+    return {
+      refs,
+      base: [...toChat(request), { role: 'assistant', content: run.text }, ...(later.length > 0 ? recent(later, LATER_BUDGET) : []).map((item) => toMessage(line(item)))],
+    }
+  }
+
+  #checkRequest(check: CheckRow): CheckRequest & { refs: StoredRef[] } {
+    const agent = this.agent(check.agentId)
+    const { question, history } = this.#conversation(check)
+    const { title, background } = this.thread(check.threadId)
+    const visit: Visit = {
+      title, background, notes: this.#notes(check.threadId).map(noteText), question: question.text,
+      others: this.#members(check.threadId).filter((item) => item.id !== agent.id).map(({ name, intro }) => ({ name, intro })),
+      recent: recent(history, VISIT_BUDGET).map((item) => ({ ...lineOf(item), own: item.agentId === agent.id })),
+    }
+    return { ...this.#branch(agent, check.sourceId!, JSON.parse(check.excluded) as string[]), from: this.thread(check.sourceId!).title, visit }
+  }
+
+  #speakCall(run: RunRow, checkId: string): Call {
+    const check = this.#checkRow(checkId)!
+    const { refs, ...request } = this.#checkRequest(check)
+    // 判断之后，成员可能又在那个讨论里回答过，这时带上的经验会比判断时多，要一并核对。
+    const checked = JSON.parse(check.experiences) as StoredRef[]
+    const used = [...checked, ...refs.filter((ref) => !checked.some((item) => item.id === ref.id))]
+    this.#run('UPDATE runs SET experiences = ? WHERE id = ?', JSON.stringify(used), run.id)
+    const since = this.#conversation(run).replies.map((item) => ({ ...lineOf(item), own: item.agentId === run.agentId }))
+    return { kind: 'speak', request: { ...request, point: check.point, since } }
+  }
+
+  #checkRow(id: string): CheckRow | undefined {
+    return this.#get(
+      `SELECT c.id, c.turn_id AS turnId, c.agent_id AS agentId, c.config_version AS configVersion, c.source_thread_id AS sourceId, c.status, c.model, c.point, c.experiences,
+       t.thread_id AS threadId, t.question_id AS questionId, t.status AS turnStatus, t.excluded
+       FROM checks c JOIN turns t ON t.id = c.turn_id WHERE c.id = ?`, id,
+    )
+  }
+
+  /** 依据的讨论还在、没有设为不外传，成员的设定和用到的经验也没有改动。 */
+  #checkHolds(check: CheckRow): boolean {
+    return check.sourceId !== null && this.thread(check.sourceId).sealed === 0 &&
+      this.agent(check.agentId).configVersion === check.configVersion &&
+      (JSON.parse(check.experiences) as StoredRef[]).every((ref) => this.#experienceHolds(ref, check.agentId))
+  }
+
+  /** 作废依据已经改动的判断和举手，不留下内容，返回受影响的轮次。sourceId 指定时，依据那个讨论的全部作废。 */
+  #dropOutdatedChecks(sourceId?: string): string[] {
+    const open = this.#all<{ id: string }>(
+      `SELECT c.id FROM checks c JOIN turns t ON t.id = c.turn_id WHERE t.status = 'active' AND c.status IN ('queued', 'running', 'raised')`,
+    ).map(({ id }) => this.#checkRow(id)!).filter((check) => check.sourceId === (sourceId ?? null) || !this.#checkHolds(check))
+    for (const { id } of open) this.#run(`UPDATE checks SET status = 'stale', point = '', finished_at = ? WHERE id = ?`, Date.now(), id)
+    return [...new Set(open.map((check) => check.turnId))]
+  }
+
+  queuedChecks(): string[] {
+    return this.#all<{ id: string }>(`SELECT id FROM checks WHERE status = 'queued' ORDER BY rowid`).map((item) => item.id)
+  }
+
+  isChecking(id: string): boolean {
+    const check = this.#checkRow(id)
+    return check?.status === 'running' && check.turnStatus === 'active' && this.#checkHolds(check)
+  }
+
+  claimCheck(id: string): { model: string; call: Call } | undefined {
+    return this.#tx(() => {
+      const check = this.#checkRow(id)
+      if (check?.status !== 'queued') return undefined
+      if (check.turnStatus !== 'active' || !this.#checkHolds(check)) {
+        this.#run(`UPDATE checks SET status = 'stale' WHERE id = ?`, id)
+        this.#resume(check.turnId)
+        return undefined
+      }
+      const { refs, ...request } = this.#checkRequest(check)
+      this.#run(`UPDATE checks SET status = 'running', started_at = ?, experiences = ? WHERE id = ?`, Date.now(), JSON.stringify(refs), id)
+      return { model: check.model, call: { kind: 'check', request } }
+    })
+  }
+
+  /** 失败、超时或结果不合格都当作没有举手。讨论若正等着这次判断，就接着往下走。 */
+  finishCheck(id: string, result: ModelResult | { error: string; usage: Usage | null }): void {
+    this.#tx(() => {
+      const check = this.#checkRow(id)
+      if (!check) return
+      this.#recordUsage('checks', id, result.usage)
+      if (check.status !== 'running') return
+      const raise = 'error' in result ? undefined : acceptRaise(parseJson(result.text))
+      const status = check.turnStatus !== 'active' || !this.#checkHolds(check) ? 'stale' : raise === undefined ? 'failed' : raise.raise ? 'raised' : 'quiet'
+      this.#run(
+        'UPDATE checks SET status = ?, point = ?, weight = ?, error = ?, finished_at = ? WHERE id = ?',
+        status, status === 'raised' ? raise!.point : '', raise?.weight ?? 0, 'error' in result ? result.error : raise === undefined ? 'malformed' : null, Date.now(), id,
+      )
+      this.#resume(check.turnId)
+    })
+  }
+
+  /** 会控已有结论、正等着成员判断时，继续下一步。仍有请求在进行就什么也不做。 */
+  #resume(turnId: string): void {
+    const last = this.#get<{ status: string; kind: string; outcome: string | null; active: number }>(
+      `SELECT r.status, r.kind, r.outcome, t.status = 'active' AS active FROM runs r JOIN turns t ON t.id = r.turn_id
+       WHERE t.id = ? ORDER BY r.step DESC LIMIT 1`, turnId,
+    )
+    if (!last?.active || last.status === 'queued' || last.status === 'running' || last.kind !== 'decide' || last.outcome === null) return
+    this.#schedule(turnId, { kind: 'decision', action: (JSON.parse(last.outcome) as Outcome).action })
+  }
+
+  /** 每次提问里谁说了、谁没说，各自的依据是什么。只列已经结束的多人讨论。 */
+  #floors(threadId: string): { afterSeq: number; entries: FloorEntry[] }[] {
+    const turns = this.#all<{ id: string; seq: number }>(
+      `SELECT t.id, max(q.seq, coalesce((SELECT max(m.seq) FROM messages m JOIN runs r ON r.id = m.run_id WHERE r.turn_id = t.id), 0)) AS seq
+       FROM turns t JOIN messages q ON q.id = t.question_id WHERE t.thread_id = ? AND t.mode = 'auto' AND t.status = 'done' ORDER BY t.rowid`, threadId,
+    )
+    const names = new Map(this.#all<{ id: string; name: string }>('SELECT id, name FROM agents').map((item) => [item.id, item.name]))
+    return turns.flatMap(({ id, seq }) => {
+      const runs = this.#all<{ agentId: string; kind: string; outcome: string | null }>(
+        `SELECT agent_id AS agentId, kind, outcome FROM runs WHERE turn_id = ? AND status = 'done' ORDER BY step`, id,
+      )
+      const checks = this.#all<NonNullable<FloorEntry['check']> & { agentId: string }>(
+        `SELECT agent_id AS agentId, status, point, source_thread_id AS sourceThreadId, input_tokens AS input, cached_tokens AS cached FROM checks WHERE turn_id = ? ORDER BY rowid`, id,
+      )
+      const spoke = new Set(runs.filter((item) => item.kind === 'reply').map((item) => item.agentId))
+      const scores = new Map<string, number>()
+      // 没说的取最后一次分数，它最接近“为什么没有再请 TA”；说了的取开口前的那次。
+      const done = new Set<string>()
+      for (const { agentId, kind, outcome } of runs) {
+        if (kind === 'reply') done.add(agentId)
+        else if (outcome !== null) for (const item of (JSON.parse(outcome) as Outcome).scores) if (!done.has(item.agentId)) scores.set(item.agentId, item.score)
+      }
+      const ids = [...new Set([...spoke, ...scores.keys(), ...checks.map((item) => item.agentId)])]
+      if (ids.length === 0) return []
+      return [{
+        afterSeq: seq,
+        entries: ids.map((agentId) => {
+          const { agentId: _, ...check } = checks.find((item) => item.agentId === agentId) ?? { agentId }
+          return { agentId, name: names.get(agentId) ?? '', spoke: spoke.has(agentId), score: scores.get(agentId) ?? null, check: 'status' in check ? check as FloorEntry['check'] : null }
+        }),
+      }]
+    })
   }
 
   /** 提交结果。所有核对与写入在同一事务内，任一不符则丢弃正文。 */
@@ -689,33 +1035,35 @@ export class Store {
     })
   }
 
-  /** 选人只是辅助：结果不合格时，还没人回答就请第一位成员，已有回答就到此为止。 */
+  /** 打分只是辅助：结果不合格时，还没人回答就请默认人选，已有回答就到此为止。 */
   #applyDecision(run: RunRow, text: string): void {
     const offered = this.#offered.get(run.id) ?? []
     const available = this.#candidates(run).map((agent) => agent.id)
-    const accepted = accept(parseJson(text), { candidates: offered.map((_, index) => `m${index + 1}`), replies: run.replies })
-    let action: Action = accepted.ok ? accepted.action : { action: 'agent', id: '', text: '' }
-    if (action.action === 'agent') {
-      const chosen = offered[Number(action.id.slice(1)) - 1]
-      // 选中的成员在选人期间换成了不能用的模型，也按不合格处理。
-      if (chosen !== undefined && available.includes(chosen)) return this.#schedule(run.turnId, { kind: 'decision', action: { ...action, id: chosen } })
-      if (run.replies === 0 && available.length > 0) return this.#pickDefault(run)
-      action = { action: 'stop', text: run.replies === 0 ? '目前没有成员可以回答，请检查成员的模型设置。' : '已经回答过了' }
-    }
+    const verdict = accept(parseJson(text), offered.map((_, index) => `m${index + 1}`))
+    if (!verdict) return this.#decided(run, this.#fallback(run))
+    // 打分期间换成了不能用的模型的成员，不再参与。
+    const scores = verdict.scores.map((item, index) => ({ ...item, id: offered[index]! })).filter((item) => available.includes(item.id))
+    this.#decided(run, settle({ ...verdict, scores }, run.replies), scores.map((item) => ({ agentId: item.id, score: item.score })))
+  }
+
+  /** 记下会控的结论并继续。结论要存下来，因为可能还要等成员判断完才能走下一步。 */
+  #decided(run: RunRow, action: Action, scores: Outcome['scores'] = []): void {
+    this.#run('UPDATE runs SET outcome = ? WHERE id = ?', JSON.stringify({ scores, action } satisfies Outcome), run.id)
     // 向用户提问，或者一个人都没回答就结束时，要让用户看到原因。
-    if (action.action === 'user' || run.replies === 0) this.#insertMessage(run.threadId, action.text, null, run.id, 'host')
+    if (action.action === 'user' || (action.action === 'stop' && run.replies === 0)) this.#insertMessage(run.threadId, action.text, null, run.id, 'host')
     this.#schedule(run.turnId, { kind: 'decision', action })
   }
 
-  /** 选不出人时的默认人选：问题里提到名字的，否则第一位。 */
-  #pickDefault(run: RunRow): void {
+  /** 会控给不出结论时：已有回答就结束；否则请问题里提到名字的成员，没提到就请第一位。 */
+  #fallback(run: RunRow): Action {
+    if (run.replies > 0) return { action: 'stop', text: '已经回答过了' }
     const { text } = this.#get<{ text: string }>('SELECT text FROM messages WHERE id = ?', run.questionId)!
     const candidates = this.#candidates(run)
-    const agent = candidates.find((item) => text.includes(item.name)) ?? candidates[0]!
-    this.#schedule(run.turnId, { kind: 'decision', action: { action: 'agent', id: agent.id, text: '' } })
+    const agent = candidates.find((item) => text.includes(item.name)) ?? candidates[0]
+    return agent ? { action: 'agent', id: agent.id, text: '' } : { action: 'stop', text: '目前没有成员可以回答，请检查成员的模型设置。' }
   }
 
-  /** 供应商失败、超时或返回空内容。不自动重试回答，选人失败则直接请默认人选。 */
+  /** 供应商失败、超时或返回空内容。不自动重试回答。打分失败时先换成员所在的供应商，再不行就用默认人选。 */
   fail(runId: string, error: 'timeout' | 'empty_reply' | ProviderFailure, usage: Usage | null = null): void {
     this.#tx(() => {
       const run = this.#runRow(runId)
@@ -723,10 +1071,16 @@ export class Store {
       if (run?.status !== 'running') return
       this.#forget(runId)
       this.#run(`UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`, error, Date.now(), runId)
-      // 已经有人回答过，选人失败就当作到此为止，不必让用户处理。
-      if (run.kind === 'decide' && run.replies > 0) return this.#finish(run.turnId, run.threadId)
-      if (run.kind === 'decide' && !HOPELESS.includes(error) && !this.#dropIfOutdated(run) && this.#candidates(run).length > 0) return this.#pickDefault(run)
+      if (run.kind === 'decide' && !this.#dropIfOutdated(run)) {
+        if (run.model === this.#decider?.model) {
+          this.#run('UPDATE turns SET decisions = decisions - 1 WHERE id = ?', run.turnId)
+          return this.#enqueue(run.turnId, 'decide', this.agent(run.agentId), { ownDecider: true })
+        }
+        // 已经有人回答过，打分失败就当作到此为止，不必让用户处理。
+        if (run.replies > 0 || !HOPELESS.includes(error)) return this.#decided(run, this.#fallback(run))
+      }
       this.#run(`UPDATE turns SET status = 'failed', reason = ? WHERE id = ? AND status = 'active'`, error, run.turnId)
+      this.#dropChecks(run.turnId)
     })
   }
 
@@ -753,7 +1107,7 @@ export class Store {
       if (this.#latestTurn(threadId)?.status === 'active') throw new AppError(409, 'turn_active', '等成员说完再总结')
       const agent = this.#reflector(threadId)
       if (!this.#news(threadId) || !agent) throw new AppError(422, 'nothing_new', '还没有新的讨论内容可以总结')
-      this.#checkConsent(agent)
+      this.#checkConsent(this.#model(agent.modelId))
       this.#run('UPDATE threads SET reflect_at = 0 WHERE id = ?', threadId)
     })
   }
@@ -790,7 +1144,10 @@ export class Store {
       const row = this.#get<{ threadId: string }>(`SELECT thread_id AS threadId FROM reflections WHERE id = ? AND status = 'running'`, id)
       if (!row || !material) return
       const { request, owners, sources, known } = material
-      const learned = 'error' in result ? undefined : acceptLearned(parseJson(result.text), request)
+      const parsed = 'error' in result ? undefined : parseJson(result.text)
+      const all = acceptLearned(parsed, request)
+      // 示例里的话是编的，不当成用户的偏好记住。
+      const learned = all && this.thread(row.threadId).demo ? [] : all
       if (!learned) {
         const error = 'error' in result ? result.error : 'malformed'
         this.#run(`UPDATE reflections SET status = 'failed', error = ? WHERE id = ?`, error, id)
@@ -821,9 +1178,23 @@ export class Store {
         if (old) this.#run('UPDATE experiences SET replaced_by = ? WHERE id = ? AND version = ? AND replaced_by IS NULL', experienceId, old.id, old.version)
       }
       this.#run(`UPDATE reflections SET status = 'done', learned = ? WHERE id = ?`, saved, id)
+      this.#saveNotes(row.threadId, material, acceptNotes(parsed, request))
       // 这次没装下的接着总结。讨论已有新的计划时，以新的为准。
       if (material.more) this.#run('UPDATE threads SET reflect_at = coalesce(reflect_at, ?) WHERE id = ?', Date.now(), row.threadId)
     })
+  }
+
+  #saveNotes(threadId: string, material: Material, noted: ReturnType<typeof acceptNotes>): void {
+    if (!noted) return
+    for (const item of noted) {
+      const id = randomUUID()
+      this.#run('INSERT INTO notes (id, thread_id, kind, text, source_message_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        id, threadId, item.kind, item.text, material.sources.get(item.source)!, Date.now())
+      const old = item.replaces === null ? undefined : material.notes.get(item.replaces)
+      if (old) this.#run('UPDATE notes SET replaced_by = ? WHERE id = ? AND confirmed = 0', id, old)
+    }
+    // 只有从头连续记下来的，才能代替原文。升级前的旧讨论中间有缺口，一直给原文。
+    this.#run('UPDATE threads SET noted_seq = ? WHERE id = ? AND noted_seq = ?', material.upto, threadId, material.after)
   }
 
   /**
@@ -847,7 +1218,9 @@ export class Store {
     }
     const spoken = [...recent(all.filter((item) => item.seq <= after), Math.max(REFLECT_BUDGET - batch.reduce((sum, item) => sum + estimateTokens(item.text), 0), 0)), ...batch]
     const experiences = this.listExperiences().filter((item) => item.enabled === 1 && item.replacedBy === null && codes.has(item.ownerId))
+    const notes = this.#notes(threadId)
     const request: ReflectRequest = {
+      notes: notes.map((item, index) => ({ id: `n${index + 1}`, text: item.text, fixed: item.confirmed === 1 })),
       members: members.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })),
       messages: spoken.map((item) => ({
         id: `s${item.seq}`, author: item.kind === 'host' ? '主持人' : item.author, text: item.text, fresh: item.seq > after,
@@ -859,7 +1232,7 @@ export class Store {
       })),
     }
     return {
-      request, owners, upto: batch.at(-1)!.seq, more: batch.length < news.length, sources: new Map(spoken.map((item) => [`s${item.seq}`, item.id])),
+      request, owners, notes: new Map(notes.map((item, index) => [`n${index + 1}`, item.id])), after, upto: batch.at(-1)!.seq, more: batch.length < news.length, sources: new Map(spoken.map((item) => [`s${item.seq}`, item.id])),
       known: new Map(experiences.map((item, index) => [`e${index + 1}`, { id: item.id, version: item.version }])),
     }
   }
@@ -892,8 +1265,8 @@ export class Store {
   // ---- 内部 ----
 
   /** 供应商没有给出用量时保持为空，表示未知。 */
-  #recordUsage(table: 'runs' | 'reflections', id: string, usage: Usage | null): void {
-    if (usage) this.#run(`UPDATE ${table} SET input_tokens = ?, output_tokens = ? WHERE id = ?`, usage.input, usage.output, id)
+  #recordUsage(table: 'runs' | 'reflections' | 'checks', id: string, usage: Usage | null): void {
+    if (usage) this.#run(`UPDATE ${table} SET input_tokens = ?, cached_tokens = ?, output_tokens = ? WHERE id = ?`, usage.input, usage.cached ?? null, usage.output, id)
   }
 
   /** 一次请求结束后，清掉它在内存里的内容。 */
@@ -926,9 +1299,16 @@ export class Store {
        AND turn_id IN (SELECT id FROM turns WHERE thread_id = ? AND status = 'active')`,
       reason, Date.now(), threadId,
     )
+    const active = this.#get<{ id: string }>(`SELECT id FROM turns WHERE thread_id = ? AND status = 'active'`, threadId)
+    if (active) this.#dropChecks(active.id)
     this.#run(`UPDATE turns SET status = ?, reason = ? WHERE thread_id = ? AND status = 'active'`, status, reason, threadId)
     this.#run('UPDATE threads SET turn_version = turn_version + 1 WHERE id = ?', threadId)
     return this.thread(threadId).turnVersion
+  }
+
+  /** 一轮结束后，还没完成的判断不再需要。 */
+  #dropChecks(turnId: string): void {
+    this.#run(`UPDATE checks SET status = 'stale', finished_at = ? WHERE turn_id = ? AND status IN ('queued', 'running')`, Date.now(), turnId)
   }
 
   /** 按调度策略登记唯一的下一步，或结束这一轮。 */
@@ -937,21 +1317,37 @@ export class Store {
       `SELECT thread_id AS threadId, mode, target_id AS targetId, replies, decisions FROM turns WHERE id = ?`, turnId,
     )!
     const candidates = turn.mode === 'answer' ? [this.agent(turn.targetId)] : this.#candidates({ turnId, threadId: turn.threadId })
+    const raised = this.#all<{ id: string; agentId: string }>(
+      `SELECT id, agent_id AS agentId FROM checks WHERE turn_id = ? AND status = 'raised'
+       AND id NOT IN (SELECT check_id FROM runs WHERE turn_id = ? AND check_id IS NOT NULL) ORDER BY weight DESC, rowid`, turnId, turnId,
+    )
+    const thinking = this.#all<{ agentId: string }>(`SELECT agent_id AS agentId FROM checks WHERE turn_id = ? AND status IN ('queued', 'running')`, turnId)
     const step = next({
       mode: turn.mode, candidates: candidates.map((item) => item.id), target: turn.targetId,
-      replies: turn.replies, decisions: turn.decisions, last,
+      replies: turn.replies, decisions: turn.decisions, hands: raised.map((item) => item.agentId), thinking: thinking.map((item) => item.agentId), last,
     })
+    if (step.do === 'hold') return
     // 除了刚说完的那位，没有别人可以接话时也到此为止。
     if (step.do === 'wait' || candidates.length === 0) return this.#finish(turnId, turn.threadId)
-    const agent = step.do === 'reply' ? candidates.find((item) => item.id === step.agentId)! : candidates[0]!
-    const { provider, model } = step.do === 'reply' ? this.#model(agent.modelId) : this.#deciderFor(agent)
-    const refs = step.do === 'reply' ? this.#carry(turnId, turn.threadId, agent.id) : []
-    const note = last.kind === 'decision' && last.action.action === 'agent' ? last.action.text : ''
+    if (step.do === 'decide') return this.#enqueue(turnId, 'decide', candidates[0]!)
+    const agent = candidates.find((item) => item.id === step.agentId)!
+    const checkId = raised.find((item) => item.agentId === agent.id)?.id
+    const chosen = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === agent.id
+    this.#enqueue(turnId, 'reply', agent, {
+      note: chosen && checkId === undefined ? last.action.text : '', checkId,
+      refs: checkId === undefined ? this.#carry(turnId, turn.threadId, agent.id) : JSON.parse(this.#checkRow(checkId)!.experiences) as StoredRef[],
+    })
+  }
+
+  #enqueue(turnId: string, kind: 'reply' | 'decide', agent: Agent, { note = '', checkId, refs = [], ownDecider = false }: {
+    note?: string; checkId?: string; refs?: StoredRef[]; /** 专门的决策模型刚失败，改用成员所在的供应商。 */ ownDecider?: boolean
+  } = {}): void {
+    const { provider, model } = kind === 'reply' ? this.#model(agent.modelId) : (!ownDecider && this.#decider) || this.#deciderFor(agent)
     this.#run('UPDATE turns SET target_id = ?, target_config_version = ? WHERE id = ?', agent.id, agent.configVersion, turnId)
     this.#run(
-      `INSERT INTO runs (id, turn_id, step, kind, agent_id, config_version, provider, model, note, experiences, status)
-       VALUES (?, ?, (SELECT count(*) + 1 FROM runs WHERE turn_id = ?), ?, ?, ?, ?, ?, ?, ?, 'queued')`,
-      randomUUID(), turnId, turnId, step.do, agent.id, agent.configVersion, provider, model, note, JSON.stringify(refs),
+      `INSERT INTO runs (id, turn_id, step, kind, agent_id, config_version, provider, model, note, experiences, check_id, status)
+       VALUES (?, ?, (SELECT count(*) + 1 FROM runs WHERE turn_id = ?), ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`,
+      randomUUID(), turnId, turnId, kind, agent.id, agent.configVersion, provider, model, note, JSON.stringify(refs), checkId ?? null,
     )
   }
 
@@ -975,6 +1371,7 @@ export class Store {
   }
 
   #finish(turnId: string, threadId: string): void {
+    this.#dropChecks(turnId)
     this.#run(`UPDATE turns SET status = 'done' WHERE id = ?`, turnId)
     this.#planReflection(threadId)
   }
@@ -984,7 +1381,7 @@ export class Store {
     return this.#get<RunRow>(
       `SELECT r.id, r.status, r.kind, r.agent_id AS agentId, r.config_version AS configVersion, r.model, r.note, r.experiences,
        t.id AS turnId, t.thread_id AS threadId, t.version AS turnVersion, t.status AS turnStatus,
-       t.question_id AS questionId, t.replies, t.decisions
+       t.question_id AS questionId, t.replies, t.decisions, r.check_id AS checkId
        FROM runs r JOIN turns t ON t.id = r.turn_id WHERE r.id = ?`, id,
     )
   }
@@ -995,27 +1392,36 @@ export class Store {
       this.thread(run.threadId).turnVersion === run.turnVersion &&
       this.#isMember(run.threadId, run.agentId) &&
       this.agent(run.agentId).configVersion === run.configVersion
-    const reason = !current ? 'outdated' : this.#experiencesHold(run) ? undefined : 'experience_changed'
+    const reason = !current ? 'outdated' : !this.#experiencesHold(run) ? 'experience_changed'
+      : run.checkId !== null && this.#checkRow(run.checkId)!.status !== 'raised' ? 'source_changed' : undefined
     if (!reason) return false
     this.#forget(run.id)
     this.#run(`UPDATE runs SET status = 'stale', error = ?, finished_at = ? WHERE id = ?`, reason, Date.now(), run.id)
     this.#run(`UPDATE turns SET status = 'superseded', reason = ? WHERE id = ? AND status = 'active'`, reason, run.turnId)
+    this.#dropChecks(run.turnId)
     return true
   }
 
   #experiencesHold(run: RunRow): boolean {
-    return (JSON.parse(run.experiences) as StoredRef[]).every((ref) => {
-      const now = this.#get<Experience>(`SELECT ${EXPERIENCE} FROM experiences WHERE id = ?`, ref.id)
-      // 被新经验取代不算改动，在途的回答照常完成。
-      return now !== undefined && now.version === ref.version && isAvailable({ ...now, replacedBy: null }, run.agentId)
-    })
+    return (JSON.parse(run.experiences) as StoredRef[]).every((ref) => this.#experienceHolds(ref, run.agentId))
   }
 
-  /** 经验改动后立即结束引用它的在途请求，不必等模型返回。是否能发布仍以 publish 的核对为准。 */
-  #dropOutdatedRuns(): void {
+  #experienceHolds(ref: ExperienceRef, agentId: string): boolean {
+    const now = this.#get<Experience>(`SELECT ${EXPERIENCE} FROM experiences WHERE id = ?`, ref.id)
+    // 被新经验取代不算改动，在途的回答照常完成。
+    return now !== undefined && now.version === ref.version && isAvailable({ ...now, replacedBy: null }, agentId)
+  }
+
+  /**
+   * 经验、要点或依据的讨论改动后，立即结束引用它的在途请求，不必等模型返回。是否能发布仍以 publish 的核对为准。
+   * 只是有人举手作废时，讨论照常往下走。
+   */
+  #dropOutdatedRuns(sourceId?: string): void {
+    const waiting = this.#dropOutdatedChecks(sourceId)
     for (const { id } of this.#all<{ id: string }>(`SELECT id FROM runs WHERE status IN ('queued', 'running')`)) {
       this.#dropIfOutdated(this.#runRow(id)!)
     }
+    for (const turnId of waiting) this.#resume(turnId)
   }
 
   #latestTurn(threadId: string): Turn | undefined {
@@ -1098,6 +1504,9 @@ export class Store {
 function experienceText({ text, condition }: { text: string; condition: string }): string {
   return condition === '' ? text : `适用条件：${condition}\n${text}`
 }
+
+const NOTE_LABEL: Record<NoteKind, string> = { fact: '事实', decision: '决定', open: '待定' }
+const noteText = ({ kind, text, confirmed }: Note) => `${NOTE_LABEL[kind]}${confirmed ? '（用户确认）' : ''}：${text}`
 
 const lineOf = ({ author, kind, text }: Spoken): Line => ({ author, own: false, host: kind === 'host', cut: kind === 'partial', text })
 

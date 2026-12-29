@@ -1,8 +1,8 @@
 import type { Live } from './live.ts'
-import { ProviderError, type Call, type ModelResult, type Provider, type ProviderFailure, type Usage } from './provider.ts'
+import { ProviderError, isSpoken, type Call, type ModelResult, type Provider, type ProviderFailure, type Usage } from './provider.ts'
 import type { Store } from './store.ts'
 
-const DEFAULT_TIMEOUTS: Record<Call['kind'], number> = { reply: 180_000, decide: 12_000, reflect: 60_000 }
+const DEFAULT_TIMEOUTS: Record<Call['kind'], number> = { reply: 180_000, speak: 60_000, check: 12_000, decide: 12_000, reflect: 60_000 }
 /** setTimeout 的上限约 24 天，这里取短一些，到时再算。 */
 const MAX_WAIT_MS = 60 * 60_000
 
@@ -30,6 +30,7 @@ export class Engine {
       if (!wanted()) controller.abort()
     }
     for (const id of this.#store.queuedRuns()) this.#start(id, () => this.#reply(id))
+    for (const id of this.#store.queuedChecks()) this.#start(id, () => this.#check(id))
     for (const id of this.#store.dueReflections()) this.#start(id, () => this.#reflect(id))
     clearTimeout(this.#timer)
     const next = this.#store.nextReflectionAt()
@@ -55,12 +56,21 @@ export class Engine {
   async #reply(runId: string): Promise<void> {
     const claimed = this.#store.claim(runId)
     if (!claimed) return
-    const onText = claimed.call.kind === 'reply'
+    const onText = isSpoken(claimed.call)
       ? (delta: string) => { if (this.#store.draft(runId, delta)) this.#live?.text(runId, delta) }
       : undefined
     const result = await this.#call(runId, claimed.model, claimed.call, () => this.#store.isRunning(runId), onText)
     if ('error' in result) this.#store.fail(runId, result.error, result.usage)
     else this.#store.publish(runId, result)
+    this.sync()
+  }
+
+  /** 与会控同时进行，互不等待。出错或超时只当作没有举手，不影响讨论。 */
+  async #check(id: string): Promise<void> {
+    const claimed = this.#store.claimCheck(id)
+    if (!claimed) return
+    const result = await this.#call(id, claimed.model, claimed.call, () => this.#store.isChecking(id))
+    this.#store.finishCheck(id, result)
     this.sync()
   }
 

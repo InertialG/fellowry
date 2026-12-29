@@ -1,11 +1,11 @@
-import { ArrowUp, Check, Leaf, Sprout } from 'lucide-react'
+import { ArrowUp, Check, Hand, Leaf, Sprout } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ask } from './actions.tsx'
 import { api, type Act, type State } from './api.ts'
 import { Avatar, Button, cn, hasMouse } from './components/ui.tsx'
 import { clearSentDraft, currentDraft, setDraft, useDraft } from './drafts.ts'
 import { nameOf } from './experiences.tsx'
-import { ROLES } from './roles.ts'
+import { ROLES } from '../core/roles.ts'
 import { submitOnEnter } from './Composer.tsx'
 
 const NEW = 'new'
@@ -57,7 +57,7 @@ export function HomePage({ state, act, memberId, menu }: { state: State; act: Ac
       <div className="px-4 pt-2 md:hidden">{menu}</div>
       <div className="mx-auto w-full max-w-2xl px-4 pb-12 pt-6 md:pt-[12vh]">
         <h1 className="text-2xl font-semibold tracking-tight md:text-[28px]">今天想和团队聊什么？</h1>
-        <p className="mt-2 text-sm leading-6 text-muted-foreground">他们会互相接话，也会从你的反馈里学到东西，带到下一次讨论。</p>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">知道的人会站出来说，其他人保持安静。他们也会从你的反馈里学到东西。</p>
 
         <div className="mt-6 rounded-2xl border bg-background p-2 shadow-sm focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20">
           <textarea ref={box} aria-label="想聊的内容" rows={3} maxLength={20000} value={draft.text} placeholder="写下一个问题、想法，或者贴上一段材料"
@@ -72,6 +72,14 @@ export function HomePage({ state, act, memberId, menu }: { state: State; act: Ac
           <div className="mt-3 flex flex-wrap gap-2">
             {EXAMPLES.map((item) => <Button key={item} size="sm" className="h-auto whitespace-normal py-1.5 text-left font-normal text-muted-foreground" onClick={() => { setDraft(NEW, item); box.current?.focus() }}>{item}</Button>)}
           </div>
+        )}
+
+        {!state.threads.some((thread) => thread.demo === 1) && (
+          <button type="button" className="mt-4 flex w-full items-center gap-3 rounded-xl border border-growth-border bg-growth p-3 text-left text-sm leading-6"
+            onClick={() => act(async () => { location.hash = `thread/${(await api<{ id: string }>('POST', '/demo')).id}` })}>
+            <Hand className="size-5 shrink-0 text-growth-foreground" />
+            <span><strong className="font-medium">看一个示例：没人问，TA 也会站出来</strong><span className="block text-xs leading-5 text-muted-foreground">方案快定下来时，一位没说话的成员想起在别处知道的事。没有问题时，大家保持安静。</span></span>
+          </button>
         )}
 
         {state.agents.length > 0 && (

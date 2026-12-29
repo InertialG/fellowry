@@ -8,10 +8,7 @@ export function selectExperiences<T extends { text: string; condition: string }>
   const words = grams(context)
   const ranked = items
     .map((item, index) => {
-      const own = grams(`${item.condition}\n${item.text}`)
-      let shared = 0
-      for (const word of own) if (words.has(word)) shared++
-      return { item, index, score: own.size === 0 ? 0 : shared / Math.sqrt(own.size) }
+      return { item, index, score: overlap(words, `${item.condition}\n${item.text}`).score }
     })
     .sort((a, b) => b.score - a.score || b.index - a.index)
   const chosen = new Set<number>()
@@ -25,8 +22,16 @@ export function selectExperiences<T extends { text: string; condition: string }>
   return items.filter((_, index) => chosen.has(index))
 }
 
+/** 两段文字的字面重合。shared 是共有的词数，score 按长度折算，便于互相比较。 */
+export function overlap(words: Set<string>, text: string): { shared: number; score: number } {
+  const own = grams(text)
+  let shared = 0
+  for (const word of own) if (words.has(word)) shared++
+  return { shared, score: own.size === 0 ? 0 : shared / Math.sqrt(own.size) }
+}
+
 /** 中文按相邻两字、西文按单词切分，足以判断字面相关，不需要分词库。 */
-function grams(text: string): Set<string> {
+export function grams(text: string): Set<string> {
   const result = new Set<string>()
   for (const run of text.toLowerCase().match(/[a-z0-9]+|\p{Script=Han}+/gu) ?? []) {
     if (/^[a-z0-9]/.test(run)) result.add(run)

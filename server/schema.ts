@@ -146,6 +146,47 @@ CREATE UNIQUE INDEX one_running_reflection ON reflections(thread_id) WHERE statu
 ALTER TABLE experiences ADD COLUMN origin TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('user', 'auto'));
 ALTER TABLE experiences ADD COLUMN reflection_id TEXT REFERENCES reflections(id) ON DELETE SET NULL;
 ALTER TABLE experiences ADD COLUMN replaced_by TEXT REFERENCES experiences(id) ON DELETE SET NULL;  -- 被哪条新经验取代，撤回新的就恢复
+`, `
+-- 讨论的公共状态：查明的事实、定下来的事、还没定的事。固定背景仍在 threads.background，页面上叫公告。
+CREATE TABLE notes (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN ('fact', 'decision', 'open')),
+  text TEXT NOT NULL,
+  confirmed INTEGER NOT NULL DEFAULT 0,                               -- 用户写下或确认过，不会被自动取代
+  source_message_id TEXT REFERENCES messages(id),
+  replaced_by TEXT REFERENCES notes(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+ALTER TABLE threads ADD COLUMN noted_seq INTEGER NOT NULL DEFAULT 0;  -- 到这条消息为止，要点都已记下，可以不再逐条带入
+ALTER TABLE threads ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;     -- 这个讨论里的事不带到别处
+ALTER TABLE threads ADD COLUMN demo INTEGER NOT NULL DEFAULT 0;       -- 示例讨论
+
+-- 没被请到的成员，带着自己在另一个讨论里的上下文，判断要不要主动开口。
+CREATE TABLE checks (
+  id TEXT PRIMARY KEY,
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  config_version INTEGER NOT NULL,
+  source_thread_id TEXT REFERENCES threads(id),                       -- 依据哪个讨论。那个讨论删除后为空，point 一并清空
+  warm INTEGER NOT NULL,                                              -- 是否接着不久前的请求往下写
+  model TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'raised', 'quiet', 'failed', 'stale')),
+  point TEXT NOT NULL DEFAULT '',
+  experiences TEXT NOT NULL DEFAULT '[]',                             -- 判断时用到的经验，只存 id、版本和范围
+  weight REAL NOT NULL DEFAULT 0,
+  error TEXT,
+  input_tokens INTEGER,
+  cached_tokens INTEGER,
+  output_tokens INTEGER,
+  started_at INTEGER,
+  finished_at INTEGER,
+  UNIQUE (turn_id, agent_id)
+) STRICT;
+ALTER TABLE runs ADD COLUMN check_id TEXT REFERENCES checks(id);      -- 因举手而发言时，对应哪次判断
+ALTER TABLE runs ADD COLUMN outcome TEXT;                             -- 会控的打分和结论，JSON
+ALTER TABLE runs ADD COLUMN cached_tokens INTEGER;
+ALTER TABLE reflections ADD COLUMN cached_tokens INTEGER;
 `]
 
 /**
