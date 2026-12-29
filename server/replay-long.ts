@@ -12,7 +12,7 @@
 import { accept, settle } from '../core/controller.ts'
 import type { DecideRequest } from '../core/decide.ts'
 import { acceptRaise } from '../core/raise.ts'
-import { toChat, type ChatMessage } from '../core/request.ts'
+import { toChat, type ChatMessage, type Line } from '../core/request.ts'
 import { grams, overlap } from '../core/select.ts'
 import { estimateTokens, parseJson } from '../core/text.ts'
 import { chat, homeOf, line, mark, marks, median, MODEL, plain, readRounds, run, show, snap, tally, visitOf, type Tally } from './replay-kit.ts'
@@ -97,29 +97,45 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
     candidates: scene.members.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })), background: scene.background, notes: scene.notes,
     history: scene.lines.map(({ by, text }) => line(text, by)), question: scene.question, replies: [], remaining: 3,
   }
-  const [verdict, raises] = await Promise.all([
-    run(decider, 'subq-snap-latest', { kind: 'decide', request }, into.cost).then((text) => accept(parseJson(text ?? ''), request.candidates.map((item) => item.id))),
+  const [picked, raises] = await Promise.all([
+    run(decider, 'subq-snap-latest', { kind: 'decide', request }, into.cost),
     Promise.all(scene.members.map(async (member) => {
       const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
       const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
       return { member, branch, failed: text === undefined, raise: acceptRaise(parseJson(text ?? '')) }
     })),
   ])
+  const verdict = accept(parseJson(picked ?? ''), request.candidates.map((item) => item.id))
   const action = verdict && settle(verdict, 0)
   const chosen = action?.action === 'agent' ? scene.members[Number(action.id.slice(1)) - 1] : undefined
-  const hands = raises.flatMap(({ member, branch, raise }) => raise?.raise ? [{ member, branch, raise }] : []).toSorted((a, b) => b.raise.weight - a.raise.weight)
-  const answer = chosen && await run(chat, MODEL, {
+  const hands = raises.flatMap(({ member, branch, raise }) => raise?.raise ? [{ member, branch, point: raise.point }] : [])
+  const speak = async ({ member, branch, point }: (typeof hands)[number], since: readonly Line[]) =>
+    ({ name: member.name, text: await run(chat, MODEL, { kind: 'speak', request: { ...branch, point, since } }, into.cost) })
+  const reply = (member: LongMember, cost: Tally) => run(chat, MODEL, {
     kind: 'reply', request: {
-      agentName: chosen.name, intro: chosen.intro, instructions: '', others: visitOf(scene, chosen).others, background: scene.background, confirmed: [], catchup: null, experiences: [],
-      history: visitOf(scene, chosen).recent, question: scene.question, replies: [], handoff: '',
+      agentName: member.name, intro: member.intro, instructions: '', others: visitOf(scene, member).others, background: scene.background, confirmed: [], catchup: null, experiences: [],
+      history: visitOf(scene, member).recent, question: scene.question, replies: [], handoff: '',
     },
-  }, into.cost)
-  if (scene.expect && level === '短' && !(chosen && answer === undefined)) mark(controller, true, answer !== undefined && scene.fact.test(answer))
-  const spoken = await Promise.all(hands.map(async ({ member, branch, raise }) => ({ name: member.name, text: await run(chat, MODEL, { kind: 'speak', request: { ...branch, point: raise.point, since: chosen && answer ? [line(answer, chosen.name)] : [] } }, into.cost) })))
-  const failed = raises.some((item) => item.failed) || spoken.some((item) => item.text === undefined)
-  const speeches = spoken.map(({ name, text }) => `${name}：${text ?? '（请求失败）'}`)
+  }, cost)
+
+  // 和应用一样：会控选中的人如果举了手，就接着自己的判断说一次，不再另外回答。
+  const own = hands.find((item) => item.member === chosen)
+  const first = chosen && (own ? await speak(own, []) : { name: chosen.name, text: await reply(chosen, into.cost) })
+  const since = first?.text === undefined ? [] : [line(first.text, first.name)]
+  const rest = await Promise.all(hands.filter((item) => item !== own).map((item) => speak(item, since)))
   into.ms.push(Date.now() - started)
-  record(into, scene, scene.expect ? speeches.some((text) => scene.fact.test(text)) : speeches.length > 0, speeches.join(' ／ ') || '（没有人主动开口）', failed)
+
+  // “只有会控”这一组不知道谁举了手，被选中的人总是普通地回答。
+  if (scene.expect && level === '短' && picked !== undefined) {
+    const plainly = chosen && (own ? await reply(chosen, warming) : first!.text)
+    if (!chosen || plainly !== undefined) mark(controller, true, plainly !== undefined && scene.fact.test(plainly))
+  }
+  const failed = picked === undefined || [...raises.filter((item) => item.failed), ...[first, ...rest].filter((item) => item && item.text === undefined)].length > 0
+  const quote = ({ name, text }: { name: string; text: string | undefined }, how: string) => `${name}（${how}）：${text ?? '（请求失败）'}`
+  const said = [...(first ? [quote(first, own ? '被选中，也举了手' : '被选中')] : []), ...rest.map((item) => quote(item, '举手'))]
+  // 该说时看整套流程有没有说到；该安静时只看有没有人举手，回答用户不算多说。
+  record(into, scene, scene.expect ? said.some((text) => scene.fact.test(text)) : hands.length > 0,
+    `${said.join(' ／ ') || '（没有人说话）'}${picked === undefined ? '（会控请求失败）' : ''}${raises.some((item) => item.failed) ? '（有判断请求失败）' : ''}`, failed)
 }
 
 const eyes = (scene: Scene) => ({ 标题: scene.title, 公告: scene.background, 发言: scene.lines, 用户刚说: scene.question })
@@ -174,7 +190,7 @@ cells.set('check 长', cells.get('check 中')!)
 
 const times = LONG_SCENES.length * rounds
 console.log(`== 结果（${LONG_SCENES.length} 个情境，各 ${rounds} 次。短：讨论只有几句；中：在场三人的讨论，各约 ${TARGET} token；长：全部 ${everyone.length} 个讨论）`)
-console.log('说对按关键词判断。多说：成员算有人开口，另两组算提到了不该提的事，请以下面的原文为准。成员在“长”与“中”相同。')
+console.log('说对按关键词判断。多说：成员算有人举手，另两组算提到了不该提的事，请以下面的原文为准。成员在“长”与“中”相同。')
 console.log(`只有会控  ${show(controller)}`)
 for (const level of LEVELS) for (const way of Object.keys(NAMES) as Way[]) {
   const { marks: item, cost, ms, invalid } = cell(way, level)
