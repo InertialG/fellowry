@@ -207,7 +207,12 @@ function retrieve(scene: Scene, members: readonly LongMember[]): string[] {
   return members.flatMap((member) => member.home.lines.map((said, index, all) => {
     const text = `［${member.home.title}］${index > 0 ? `${all[index - 1]!.by ?? '用户'}：${all[index - 1]!.text} ` : ''}${said.by ?? '用户'}：${said.text}`
     return { text, score: overlap(words, text).score }
-  })).toSorted((a, b) => b.score - a.score).filter(({ text }) => (left -= estimateTokens(text)) >= 0).map((item) => item.text)
+  })).toSorted((a, b) => b.score - a.score).flatMap(({ text }) => {
+    const size = estimateTokens(text)
+    if (size > left) return []
+    left -= size
+    return [text]
+  })
 }
 
 // ---- 跑 ----
