@@ -4,7 +4,7 @@ import { extname, join, normalize, sep } from 'node:path'
 import { KeysUnavailable, type Access } from './access.ts'
 import type { Engine } from './engine.ts'
 import type { Live } from './live.ts'
-import { AppError, type Store } from './store.ts'
+import { AppError, type Round, type Store } from './store.ts'
 
 const MAX_BODY = 256 * 1024
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -25,81 +25,71 @@ export type Gate = { publicHostname: string | null; access: Pick<Access, 'verify
 type Handler = (params: string[], body: Fields) => unknown
 
 export function createApp(store: Store, engine: Engine, live: Live, staticDir: string, { publicHostname, access }: Gate): Server {
+  /** 先停下正在说的，保留说出的部分，再开始新的一轮。同一编号重复提交时不打断。 */
+  const begin = (roomId: string, operationId: string, open: () => Round) => {
+    const known = store.submitted(roomId, operationId)
+    if (known) return known
+    engine.stop(roomId, 'superseded')
+    return engine.start(open())
+  }
+  const done = (work: void) => work ?? {}
   const routes: [method: string, pattern: RegExp, handler: Handler][] = [
-    ['GET', /^\/api\/state$/, () => ({
-      models: store.models, agents: store.listAgents(), threads: store.listThreads(), experiences: store.describeExperiences(),
-    })],
-    ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
-    ['GET', /^\/api\/agents\/([^/]+)\/history$/, ([id]) => store.agentHistory(id!)],
-    ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) =>
-      store.updateAgent(id!, { expectedVersion: body.integer('expectedVersion'), ...agentFields(body) })],
-    ['DELETE', /^\/api\/agents\/([^/]+)$/, ([id], body) => {
-      store.deleteAgent(id!, body.objects('experiences').map(experienceRef))
-      return {}
-    }],
-    ['POST', /^\/api\/experiences$/, (_, body) =>
-      store.createExperience({
-        text: body.text('text', 20_000), condition: body.optionalString('condition', 500)?.trim(),
-        ownerId: owner(body), sourceMessageId: body.optionalText('sourceMessageId', 100),
-      })],
-    ['PATCH', /^\/api\/experiences\/([^/]+)$/, ([id], body) =>
-      store.updateExperience(id!, {
-        expectedVersion: body.integer('expectedVersion'),
-        text: body.optionalText('text', 20_000), condition: body.optionalString('condition', 500)?.trim(),
-        ownerId: body.has('scope') ? owner(body) : undefined,
-        enabled: body.has('enabled') ? body.boolean('enabled') : undefined,
-      })],
-    ['DELETE', /^\/api\/experiences\/([^/]+)$/, ([id], body) => {
-      store.deleteExperience(id!, body.integer('expectedVersion'))
-      return {}
-    }],
-    ['POST', /^\/api\/consents$/, (_, body) => {
-      store.consent(body.text('provider', 100), body.text('disclosure', 100))
-      return {}
-    }],
-    ['POST', /^\/api\/threads$/, (_, body) =>
-      store.createThread({
-        title: body.text('title', 100), background: body.optionalText('background', 20_000),
-        members: body.has('members') ? body.objects('members').map(memberFields) : [],
-      })],
+    ['GET', /^\/api\/state$/, () => ({ models: store.models, agents: store.agents(), rooms: store.rooms() })],
+    ['POST', /^\/api\/consents$/, (_, body) => done(store.consent(body.text('provider', 100), body.text('disclosure', 100)))],
     ['POST', /^\/api\/demo$/, () => store.createDemo()],
-    ['POST', /^\/api\/threads\/([^/]+)\/notes$/, ([id], body) => store.addNote(id!, body.text('text', 500))],
-    ['POST', /^\/api\/notes\/([^/]+)\/confirm$/, ([id]) => store.confirmNote(id!)],
-    ['DELETE', /^\/api\/notes\/([^/]+)$/, ([id]) => {
-      store.deleteNote(id!)
+    ['DELETE', /^\/api\/demo$/, () => {
+      for (const room of store.rooms()) if (room.demo === 1) engine.stop(room.id)
+      return done(store.deleteDemo())
+    }],
+
+    ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
+    ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) => store.updateAgent(id!, { expectedVersion: body.integer('expectedVersion'), ...agentFields(body) })],
+    ['DELETE', /^\/api\/agents\/([^/]+)$/, ([id]) => done(store.deleteAgent(id!))],
+    ['GET', /^\/api\/agents\/([^/]+)\/tree$/, ([id]) => store.tree(id!)],
+    ['POST', /^\/api\/agents\/([^/]+)\/fold$/, ([id]) => {
+      const agent = store.agent(id!)
+      if (store.trunk(agent.id).length === 0) throw new AppError(409, 'nothing_to_fold', '还没有可以整理的记忆')
+      store.requireConsent([store.modelOf(agent)])
+      void engine.fold(id!, true).catch(() => {})
       return {}
     }],
-    ['POST', /^\/api\/threads\/([^/]+)\/sealed$/, ([id], body) => store.setSealed(id!, body.boolean('sealed'))],
-    ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
-    ['PATCH', /^\/api\/threads\/([^/]+)$/, ([id], body) => (body.has('title')
-      ? store.renameThread(id!, body.text('title', 100))
-      : store.updateBackground(id!, {
-        expectedVersion: body.integer('expectedVersion'), background: body.string('background', 20_000),
-      }))],
-    ['DELETE', /^\/api\/threads\/([^/]+)$/, ([id], body) => {
-      store.deleteThread(id!, body.objects('experiences').map((item) => ({ ...experienceRef(item), keep: item.boolean('keep') })))
-      return {}
+    ['DELETE', /^\/api\/segments\/([^/]+)$/, ([id]) => done(store.forget(id!))],
+
+    ['POST', /^\/api\/rooms$/, (_, body) => store.createRoom({
+      title: body.text('title', 100), notice: body.optionalString('notice', 20_000), members: body.has('members') ? body.objects('members').map(memberFields) : [],
+    })],
+    ['GET', /^\/api\/rooms\/([^/]+)$/, ([id]) => store.detail(id!)],
+    ['PATCH', /^\/api\/rooms\/([^/]+)$/, ([id], body) => store.updateRoom(id!, { title: body.optionalText('title', 100), notice: body.optionalString('notice', 20_000) })],
+    ['DELETE', /^\/api\/rooms\/([^/]+)$/, ([id]) => {
+      engine.stop(id!)
+      return done(store.deleteRoom(id!))
     }],
-    ['POST', /^\/api\/threads\/([^/]+)\/archive$/, ([id], body) => store.setArchived(id!, body.boolean('archived'))],
-    ['POST', /^\/api\/threads\/([^/]+)\/members$/, ([id], body) => store.invite(id!, memberFields(body))],
-    ['DELETE', /^\/api\/threads\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => {
-      store.removeMember(id!, agentId!)
-      return {}
+    ['POST', /^\/api\/rooms\/([^/]+)\/members$/, ([id], body) => store.join(id!, memberFields(body))],
+    ['DELETE', /^\/api\/rooms\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => done(store.leave(id!, agentId!))],
+    ['POST', /^\/api\/rooms\/([^/]+)\/facts$/, ([id], body) => store.addFact(id!, body.text('text', 500))],
+    ['DELETE', /^\/api\/facts\/([^/]+)$/, ([id]) => done(store.deleteFact(id!))],
+    ['POST', /^\/api\/rooms\/([^/]+)\/branch$/, ([id], body) => {
+      const room = store.branchRoom(id!, body.integer('seq'), body.text('title', 100))
+      engine.tidy(room.id)
+      return room
     }],
-    ['POST', /^\/api\/threads\/([^/]+)\/reflect$/, ([id]) => {
-      store.requestReflection(id!)
-      return {}
+    ['POST', /^\/api\/rooms\/([^/]+)\/say$/, ([id], body) => {
+      const input = { operationId: body.text('operationId', 100), text: body.text('text', 20_000), targetId: body.optionalText('targetId', 100), wide: body.optionalText('mode', 10) === 'wide' }
+      return begin(id!, input.operationId, () => store.say(id!, input))
     }],
-    ['POST', /^\/api\/threads\/([^/]+)\/turns$/, ([id], body) =>
-      store.createTurn(id!, {
-        operationId: body.text('operationId', 100),
-        targetId: body.optionalText('targetId', 100),
-        excluded: body.objects('excluded').map((item) => item.text('id', 100)),
-        text: body.optionalText('text', 20_000),
-        retryOf: body.optionalText('retryOf', 100),
-      })],
-    ['GET', /^\/api\/turns\/([^/]+)$/, ([id]) => store.turn(id!)],
-    ['POST', /^\/api\/turns\/([^/]+)\/stop$/, ([id]) => store.stopTurn(id!)],
+    ['POST', /^\/api\/rooms\/([^/]+)\/retry$/, ([id], body) => {
+      const operationId = body.text('operationId', 100)
+      return begin(id!, operationId, () => store.retry(id!, operationId))
+    }],
+    ['POST', /^\/api\/rooms\/([^/]+)\/stop$/, ([id]) => done(engine.stop(id!))],
+    ['POST', /^\/api\/forks\/([^/]+)\/choose$/, ([id]) => done(engine.choose(id!))],
+    ['POST', /^\/api\/forks\/([^/]+)\/branch$/, ([id], body) => engine.start(store.branchAtFork(id!, body.text('operationId', 100)))],
+    ['POST', /^\/api\/forks\/([^/]+)\/pick$/, ([id], body) => {
+      const operationId = body.text('operationId', 100)
+      const roomId = store.fork(id!)?.roomId
+      if (!roomId) throw new AppError(404, 'fork_not_found', '找不到这个想法')
+      return begin(roomId, operationId, () => store.pick(id!, operationId))
+    }],
   ]
 
   return createServer(async (request, response) => {
@@ -117,14 +107,14 @@ export function createApp(store: Store, engine: Engine, live: Live, staticDir: s
       if (access) await authenticate(access, request)
       if (!path.startsWith('/api/')) return await serveStatic(staticDir, path, request, response)
 
-      if (path === '/api/events' && request.method === 'GET') return live.connect(response, store.drafts(), SECURITY_HEADERS)
+      if (path === '/api/events' && request.method === 'GET') return live.connect(response, engine.drafts(), SECURITY_HEADERS)
       const matches = routes.filter(([, pattern]) => pattern.test(path))
       if (matches.length === 0) throw new AppError(404, 'not_found', '没有这个接口')
       const route = matches.find(([method]) => method === request.method)
       if (!route) throw new AppError(405, 'method_not_allowed', '不支持的请求方法')
       const body = request.method === 'GET' ? new Fields({}) : await readBody(request)
       const result = route[2](route[1].exec(path)!.slice(1), body)
-      if (request.method !== 'GET') engine.sync()
+      if (request.method !== 'GET') live.changed()
       send(response, 200, result)
     } catch (error) {
       if (response.headersSent) return void response.destroy()
@@ -148,18 +138,6 @@ function agentFields(body: Fields) {
 
 function memberFields(body: Fields) {
   return { agentId: body.optionalText('agentId', 100), ...agentFields(body) }
-}
-
-function experienceRef(item: Fields) {
-  return { id: item.text('id', 100), version: item.integer('version') }
-}
-
-/** 归属必须明说，缺失时不能默认成所有成员。 */
-function owner(body: Fields): string | null {
-  const scope = body.text('scope', 10)
-  if (scope === 'all') return null
-  if (scope === 'agent') return body.text('agentId', 100)
-  throw invalid('scope')
 }
 
 /** 逐字段校验不可信输入。text 要求非空，string 允许空字符串。 */
@@ -191,11 +169,6 @@ class Fields {
   }
   has(key: string): boolean {
     return this.#values[key] !== undefined
-  }
-  boolean(key: string): boolean {
-    const value = this.#values[key]
-    if (typeof value !== 'boolean') throw invalid(key)
-    return value
   }
   objects(key: string): Fields[] {
     const value = this.#values[key]

@@ -55,6 +55,8 @@ export function Modal({ open, onClose, title, description, children, className }
         <RadixDialog.Overlay className={overlay} />
         <RadixDialog.Content
           {...(description ? {} : { 'aria-describedby': undefined })}
+          // 页面顶部的提示里有登录链接，点它不关闭对话框，未保存的内容还在。
+          onInteractOutside={(event) => { if ((event.target as Element | null)?.closest('p[role=alert]')) event.preventDefault() }}
           className={cn(
             'fixed z-50 flex max-h-[88dvh] w-full flex-col bg-background shadow-xl outline-none duration-200 data-[state=open]:animate-in data-[state=closed]:animate-out',
             'inset-x-0 bottom-0 rounded-t-2xl data-[state=open]:slide-in-from-bottom data-[state=closed]:slide-out-to-bottom',
@@ -133,12 +135,18 @@ export function Badge({ tone = 'muted', className, ...props }: ComponentProps<'s
 
 const HUES = [152, 20, 262, 205, 340, 232, 182, 305]
 
+function hash(id: string): number {
+  let value = 0
+  for (const char of id) value = (value * 31 + char.charCodeAt(0)) >>> 0
+  return value
+}
+/** 每个讨论的颜色，用来在主干上认出它。 */
+export const colorOf = (id: string) => `hsl(${HUES[hash(id) % HUES.length]} 48% 48%)`
+
 /** 现成的角色各有固定颜色，其他成员按 ID 取色。 */
 export function Avatar({ id, name, size = 'md', className }: { id: string; name: string; size?: 'sm' | 'md' | 'lg'; className?: string }) {
-  let hash = 0
-  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
   const role = ROLES.findIndex((item) => item.name === name)
-  const hue = HUES[role >= 0 ? role : hash % HUES.length]!
+  const hue = HUES[role >= 0 ? role : hash(id) % HUES.length]!
   const label = /(\d+)$/.exec(name)?.[1] ?? [...name.trim()].at(-1) ?? '?'
   return (
     <span aria-hidden="true" style={{ background: `linear-gradient(140deg, hsl(${hue} 52% 48%), hsl(${hue + 24} 55% 36%))` }}

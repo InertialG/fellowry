@@ -187,6 +187,113 @@ ALTER TABLE runs ADD COLUMN check_id TEXT REFERENCES checks(id);      -- 因举�
 ALTER TABLE runs ADD COLUMN outcome TEXT;                             -- 会控的打分和结论，JSON
 ALTER TABLE runs ADD COLUMN cached_tokens INTEGER;
 ALTER TABLE reflections ADD COLUMN cached_tokens INTEGER;
+`, `
+-- 以分支为核心的新版本。成员沿用 agents，旧讨论的各表保留原样，不再读写。
+ALTER TABLE agents ADD COLUMN demo INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE rooms (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  notice TEXT NOT NULL DEFAULT '',
+  state_version INTEGER NOT NULL DEFAULT 1,   -- 公告、公共记录或成员变化时递增，成员据此知道要不要重看
+  recorded_seq INTEGER NOT NULL DEFAULT 0,    -- 到这条发言为止，已整理进公共记录
+  parent_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,  -- 从哪个讨论分出来
+  parent_seq INTEGER,
+  demo INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE room_members (
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  read_seq INTEGER NOT NULL DEFAULT 0,        -- 到这条为止已并入主干
+  seen_state INTEGER NOT NULL DEFAULT 0,
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (room_id, agent_id)
+) STRICT;
+
+CREATE TABLE facts (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  fixed INTEGER NOT NULL DEFAULT 0,           -- 用户写的，不会被自动删改
+  created_at INTEGER NOT NULL
+) STRICT;
+
+-- 用户说一句话（或让某位成员说说）引起的一轮。
+CREATE TABLE rounds (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  after_seq INTEGER NOT NULL,                 -- 由哪条发言引起
+  target_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  nudge TEXT NOT NULL DEFAULT '',             -- 用户让 TA 说说时，TA 之前想的是什么
+  wide INTEGER NOT NULL DEFAULT 0,            -- 请这位成员分几支各想一种，由用户挑
+  status TEXT NOT NULL CHECK (status IN ('active', 'done', 'failed', 'stopped')),
+  reason TEXT NOT NULL DEFAULT '',
+  scores TEXT NOT NULL DEFAULT '{}',          -- 会控第一次给每位成员的分数，JSON
+  created_at INTEGER NOT NULL,
+  UNIQUE (room_id, operation_id)
+) STRICT;
+CREATE UNIQUE INDEX one_active_round ON rounds(room_id) WHERE status = 'active';
+
+-- 从某位成员的主干末端分出的一支。
+CREATE TABLE forks (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,        -- 整理记忆的分支没有讨论
+  round_id TEXT REFERENCES rounds(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('judge', 'speak', 'fold')),
+  base INTEGER NOT NULL,                      -- 从主干的哪个位置分出
+  upto_seq INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('running', 'raised', 'quiet', 'offered', 'merged', 'dropped', 'failed')),
+  thought TEXT NOT NULL DEFAULT '',
+  fact TEXT NOT NULL DEFAULT '',
+  hold TEXT NOT NULL DEFAULT '',              -- 没开口的原因
+  angle TEXT NOT NULL DEFAULT '',             -- 多想几种时，这一支的方向
+  draft TEXT NOT NULL DEFAULT '',             -- 写好了、等用户挑的内容
+  reading TEXT,                               -- 等用户挑时，这一支读到了哪里，JSON
+  absorbed INTEGER NOT NULL DEFAULT 0,        -- 没开口，但读过的内容并回了主干
+  point TEXT NOT NULL DEFAULT '',
+  source_room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+  weight REAL NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER,
+  cached_tokens INTEGER,
+  output_tokens INTEGER,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER
+) STRICT;
+CREATE INDEX forks_by_agent ON forks(agent_id, created_at);
+CREATE INDEX forks_by_room ON forks(room_id);
+
+CREATE TABLE posts (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  author TEXT,                                -- 发言时的名字，空表示用户
+  kind TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat', 'host', 'partial')),
+  text TEXT NOT NULL,
+  fork_id TEXT REFERENCES forks(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (room_id, seq)
+) STRICT;
+
+-- 成员的主干。只追加；整理后，被取代的段落指向取代它们的笔记。
+CREATE TABLE segments (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('talk', 'note')),
+  room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+  fork_id TEXT REFERENCES forks(id) ON DELETE SET NULL,
+  input TEXT NOT NULL,
+  output TEXT NOT NULL,
+  folded_into TEXT REFERENCES segments(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX segments_by_agent ON segments(agent_id, position);
 `]
 
 /**

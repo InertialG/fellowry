@@ -4,42 +4,32 @@ import { request as httpRequest } from 'node:http'
 import { test } from 'node:test'
 import { start, tempDb } from './test-server.ts'
 
-test('进程被强制结束后重启：已发布内容还在，两处未完成的都标为中断，可手动重发', async (t) => {
+type Server = Awaited<ReturnType<typeof start>>
+const open = async (server: Server, title: string, members: object[]) => (await server.api('POST', '/api/rooms', { title, members })).body
+const say = async (server: Server, id: string, text: string) => (await server.api('POST', `/api/rooms/${id}/say`, { operationId: crypto.randomUUID(), text })).body
+const detail = async (server: Server, id: string) => (await server.api('GET', `/api/rooms/${id}`)).body
+const last = async (server: Server, id: string) => (({ status, reason }) => [status, reason])((await detail(server, id)).rounds.at(-1))
+async function finished(server: Server, id: string) {
+  while ((await last(server, id))[0] === 'active') await new Promise((resolve) => setTimeout(resolve, 20))
+}
+
+test('进程被强制结束后重启：说过的话和主干都在，未完成的标为中断，可以重来', async (t) => {
   const db = tempDb(t)
   let server = await start(t, db)
-  const threads = []
-  let agent: any
-  for (const title of ['讨论A', '讨论B']) {
-    const thread = (await server.api('POST', '/api/threads', { title, background: `${title}的背景` })).body
-    agent = (await server.api('POST', `/api/threads/${thread.id}/members`, agent ? { agentId: agent.id } : {})).body
-    threads.push(thread.id)
-  }
-  const ask = async (id: string, input: object) => {
-    return server.api('POST', `/api/threads/${id}/turns`, { operationId: crypto.randomUUID(), excluded: [], ...input })
-  }
-  const finished = async (turnId: string) => {
-    for (;;) {
-      const { body } = await server.api('GET', `/api/turns/${turnId}`)
-      if (body.status !== 'active') return body.status
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    }
-  }
-  assert.equal(await finished((await ask(threads[0], { text: '[延迟 0] 先答完一条' })).body.id), 'done')
-  for (const id of threads) assert.equal((await ask(id, { text: '[延迟 60] 等很久' })).body.status, 'active')
+  const a = await open(server, '讨论A', [{ name: '甲' }])
+  const agent = (await detail(server, a.id)).members[0]
+  const b = await open(server, '讨论B', [{ agentId: agent.id }])
+  await say(server, a.id, '[延迟 0] 先答完一条')
+  await finished(server, a.id)
+  for (const { id } of [a, b]) assert.equal((await say(server, id, '[延迟 60] 等很久')).status, 'active')
 
   await server.kill()
   server = await start(t, db)
-
-  const [detailA, detailB] = await Promise.all(threads.map(async (id) => (await server.api('GET', `/api/threads/${id}`)).body))
-  assert.equal(detailA.background, '讨论A的背景')
-  assert.equal(detailA.messages.length, 3)
-  assert.equal(detailB.members[0].id, agent.id)
-  for (const detail of [detailA, detailB]) {
-    assert.deepEqual([detail.latestTurn.status, detail.latestTurn.reason], ['interrupted', 'server_restarted'])
-  }
-  const retry = await ask(threads[1], { retryOf: detailB.latestTurn.id })
-  assert.equal(retry.body.status, 'active')
-  assert.equal((await server.api('GET', `/api/threads/${threads[1]}`)).body.messages.length, 1)
+  for (const { id } of [a, b]) assert.deepEqual(await last(server, id), ['stopped', 'server_restarted'])
+  assert.equal((await detail(server, a.id)).posts.length, 3)
+  assert.equal((await server.api('GET', `/api/agents/${agent.id}/tree`)).body.segments.length, 1)
+  assert.equal((await server.api('POST', `/api/rooms/${b.id}/retry`, { operationId: 'x' })).body.status, 'active')
+  assert.equal((await detail(server, b.id)).posts.length, 1)
 })
 
 test('接口拒绝非本机 Host、非 JSON 写入和不合格字段', async (t) => {
@@ -52,66 +42,43 @@ test('接口拒绝非本机 Host、非 JSON 写入和不合格字段', async (t)
     }).on('error', reject).end()
   })
   assert.equal(response, 403)
-  assert.equal((await fetch(`${server.url}/api/threads`, { method: 'POST', body: '{"title":"x"}' })).status, 415)
-  assert.equal((await server.api('POST', '/api/threads', { title: ' ' })).body.field, 'title')
-  assert.equal((await server.api('GET', '/api/threads/none')).status, 404)
-  // 归属必须明说，不能默认共享。
-  assert.equal((await server.api('POST', '/api/experiences', { text: '经验' })).body.field, 'scope')
-  assert.equal((await server.api('POST', '/api/experiences', { text: '经验', scope: 'agent' })).body.field, 'agentId')
+  assert.equal((await fetch(`${server.url}/api/rooms`, { method: 'POST', body: '{"title":"x"}' })).status, 415)
+  assert.equal((await server.api('POST', '/api/rooms', { title: ' ' })).body.field, 'title')
+  assert.equal((await server.api('GET', '/api/rooms/none')).status, 404)
 })
 
 test('同一数据库不能同时启动第二个进程，换端口或换路径都不行，且不影响正在进行的回答', async (t) => {
   const db = tempDb(t)
   const first = await start(t, db)
-  const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
-  await first.api('POST', `/api/threads/${thread.id}/members`, {})
-  const turn = (await first.api('POST', `/api/threads/${thread.id}/turns`, {
-    operationId: 'op', text: '[延迟 60] 问题', excluded: [],
-  })).body
-  assert.equal(turn.status, 'active')
-
+  const room = await open(first, '讨论', [{ name: '甲' }])
+  await say(first, room.id, '[延迟 60] 问题')
   symlinkSync(db, `${db}.link`)
   // PORT=0 让系统分配端口，两个进程的端口必然不同。
-  for (const path of [db, `${db}.link`]) await assert.rejects(start(t, path), /正被另一个 Fellowry 进程使用/)
-  assert.equal((await first.api('GET', `/api/turns/${turn.id}`)).body.status, 'active')
-
-  await first.kill()
-  const second = await start(t, db)
-  assert.equal((await second.api('GET', `/api/turns/${turn.id}`)).body.status, 'interrupted')
+  await Promise.all([db, `${db}.link`].map((path) => assert.rejects(start(t, path), /正被另一个 Fellowry 进程使用/)))
+  assert.deepEqual(await last(first, room.id), ['active', ''])
 })
 
-test('收到停止信号后正常退出，未完成的回答标为中断，重启后可继续使用', async (t) => {
+test('收到停止信号后正常退出，说到一半的保留下来，打开的页面不拖住退出', async (t) => {
   const db = tempDb(t)
   const first = await start(t, db)
-  const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
-  await first.api('POST', `/api/threads/${thread.id}/members`, {})
-  await first.api('POST', `/api/threads/${thread.id}/turns`, {
-    operationId: 'op', text: '[延迟 60] 问题', excluded: [],
-  })
+  const room = await open(first, '讨论', [{ name: '甲' }])
+  const response = await fetch(`${first.url}/api/events`)
+  assert.match(response.headers.get('content-type')!, /event-stream/)
+  await say(first, room.id, '[延迟 20] 问题')
+  let received = ''
+  for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+    received += chunk
+    if ((received.match(/event: text/g) ?? []).length >= 2) break
+  }
+  assert.match(received, /event: drafts\ndata: \[\]/)
+  void fetch(`${first.url}/api/events`).then((item) => item.text()).catch(() => {})
+  const began = Date.now()
   assert.equal(await first.stop(), 0)
+  assert.ok(Date.now() - began < 3500)
   // 数据已全部并入主文件，此时复制单个文件即为完整备份。
   assert.equal(existsSync(`${db}-wal`), false)
 
   const second = await start(t, db)
-  const { latestTurn, messages } = (await second.api('GET', `/api/threads/${thread.id}`)).body
-  assert.deepEqual([latestTurn.status, latestTurn.reason, messages.length], ['interrupted', 'server_restarted', 1])
-})
-
-test('页面连上后收到变化通知和逐段生成的正文；服务停止时连接不拖住退出', async (t) => {
-  const server = await start(t, tempDb(t))
-  const thread = (await server.api('POST', '/api/threads', { title: '讨论', members: [{ name: '甲', intro: '写作' }] })).body
-  const response = await fetch(`${server.url}/api/events`)
-  assert.match(response.headers.get('content-type')!, /event-stream/)
-  await server.api('POST', `/api/threads/${thread.id}/turns`, { operationId: 'op', text: '[延迟 1] 问题', excluded: [] })
-  let received = ''
-  for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
-    received += chunk
-    if ((received.match(/event: text/g) ?? []).length >= 3) break
-  }
-  assert.match(received, /event: drafts\ndata: \[\]/)
-  assert.match(received, /event: changed/)
-  void fetch(`${server.url}/api/events`).then((item) => item.text()).catch(() => {})
-  const began = Date.now()
-  assert.equal(await server.stop(), 0)
-  assert.ok(Date.now() - began < 3500)
+  assert.deepEqual(await last(second, room.id), ['stopped', 'server_restarted'])
+  assert.deepEqual((await detail(second, room.id)).posts.map((item: any) => item.kind), ['chat', 'partial'])
 })

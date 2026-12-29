@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { api, ApiError, type Disclosure, type Turn } from './api.ts'
+import { api, ApiError, type Disclosure } from './api.ts'
 import { Button, Modal } from './components/ui.tsx'
 
 type Pending = { provider: string; disclosure: Disclosure; answer: (agreed: boolean) => void }
@@ -47,20 +47,15 @@ export function ConsentDialog() {
   )
 }
 
-export type Ask = { targetId?: string; excluded: readonly string[]; text?: string; retryOf?: string }
-
-/** 网络中断时不知道是否已送达，同样的内容再次发送须沿用同一编号，避免重复提问。 */
+/** 网络中断时不知道是否已送达，同样的内容再次发送须沿用同一编号，避免重复。 */
 const operations = new Map<string, { key: string; id: string }>()
 
-/** 发送问题。返回是否已送达。 */
-export async function ask(threadId: string, input: Ask): Promise<boolean> {
-  const key = JSON.stringify(input)
-  let operation = operations.get(threadId)
-  if (operation?.key !== key) operations.set(threadId, operation = { key, id: crypto.randomUUID() })
-  const turn = await withConsent(() => api<Turn>('POST', `/threads/${threadId}/turns`, {
-    ...input, excluded: input.excluded.map((id) => ({ id })), operationId: operation.id,
-  }))
-  if (!turn) return false
-  operations.delete(threadId)
-  return true
+/** 开始新的一轮：说话、重来、让 TA 说或另开讨论。拒绝确认时返回 undefined。 */
+export async function submit<T = unknown>(path: string, body: object = {}): Promise<T | undefined> {
+  const key = JSON.stringify(body)
+  let operation = operations.get(path)
+  if (operation?.key !== key) operations.set(path, operation = { key, id: crypto.randomUUID() })
+  const result = await withConsent(() => api<T>('POST', path, { ...body, operationId: operation.id }))
+  if (result !== undefined) operations.delete(path)
+  return result
 }

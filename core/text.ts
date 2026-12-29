@@ -18,9 +18,10 @@ export function recent<T extends { text: string }>(items: readonly T[], budget: 
   return items.slice(start)
 }
 
-/** 模型按要求输出 JSON 时偶尔会包一层代码块。解析不了就返回 undefined，由调用方当作不合格处理。 */
+/** 模型按要求输出 JSON 时偶尔会包一层代码块，或在前后加一句话。解析不了就返回 undefined，由调用方当作不合格处理。 */
 export function parseJson(text: string): unknown {
-  const body = text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
+  // 前后可能带着说明，只取最外层的对象。
+  const body = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)
   try {
     return JSON.parse(body)
   } catch {
