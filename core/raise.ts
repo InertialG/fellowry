@@ -19,9 +19,9 @@ export type Raise = { raise: boolean; point: string; weight: number }
 const MAX_POINT = 200
 
 /** 离开太久时用的上下文：不接着原来的请求，只给要点和最近几条。 */
-export function toRecall(input: { name: string; intro: string; title: string; background: string; notes: readonly string[]; recent: readonly Line[] }): ChatMessage[] {
+export function toRecall(input: { name: string; intro: string; instructions: string; title: string; background: string; notes: readonly string[]; recent: readonly Line[] }): ChatMessage[] {
   return [
-    { role: 'system', content: `你是「${input.name}」，用户组建的 AI 团队里的一名长期成员。${input.intro ? `你的定位：${input.intro}` : ''}` },
+    { role: 'system', content: `你是「${input.name}」，用户组建的 AI 团队里的一名长期成员。${input.intro ? `你的定位：${input.intro}` : ''}${input.instructions ? `\n\n# 你的工作说明\n${input.instructions}` : ''}` },
     { role: 'user', content: `你参加过讨论「${input.title}」。以下是当时的内容，供你回忆。\n${JSON.stringify({ 公告: input.background, 要点: input.notes, 最近的发言: input.recent.map(lineOf) })}` },
   ]
 }

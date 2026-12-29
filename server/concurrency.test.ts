@@ -881,6 +881,12 @@ test('示例讨论与真实讨论互不影响，也不会从示例里学到经�
   assert.equal(checks().length, 2)
 })
 
+test('上下文凉了之后，仍带着成员自己的工作说明', () => {
+  const demo = store.createDemo()
+  sendAuto(demo, '周五给所有用户推送升级')
+  assert.match(prompt(checks()[0]!.call)[0]!.content, /从能用的最简单做法说起/)
+})
+
 test('专门的决策模型失败时，改由成员所在的供应商打分；第一次使用前要确认', async () => {
   const decider = { id: 'd', provider: '打分', model: 'd', label: '', disclosure: { version: '1', scope: '', text: '', links: [] } }
   store = new Store(db, SIMULATED_MODELS, 90_000, decider)
@@ -954,6 +960,7 @@ const revoked: [string, () => void][] = [
   ['删除依据的讨论', () => store.deleteThread(b.id, [])],
   ['依据的讨论设为不外传', () => { store.setSealed(b.id, true) }],
   ['删除依据讨论里的要点', () => store.deleteNote(store.threadDetail(b.id).notes[0]!.id)],
+  ['改动这位成员的工作说明', () => { store.updateAgent(jia.id, { expectedVersion: 1, instructions: '新的说明' }) }],
   ['删除用到的经验', () => { const [item] = store.listExperiences(); store.deleteExperience(item!.id, item!.version) }],
   ['停用用到的经验', () => { const [item] = store.listExperiences(); store.updateExperience(item!.id, { expectedVersion: item!.version, enabled: false }) }],
 ]

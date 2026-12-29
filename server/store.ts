@@ -254,6 +254,7 @@ export class Store {
            WHERE t.status = 'active' AND r.status IN ('queued', 'running') AND r.agent_id = ?`, id,
         )
         for (const { threadId } of active) this.#advance(threadId, 'superseded', 'agent_changed')
+        this.#dropOutdatedRuns()
       }
       return this.agent(id)
     })
@@ -868,7 +869,7 @@ export class Store {
       const { title, background } = this.thread(sourceId)
       return {
         refs: [],
-        base: toRecall({ name: agent.name, intro: agent.intro, title, background, notes: this.#notes(sourceId).map(noteText), recent: recent(all, RECALL_BUDGET).map(line) }),
+        base: toRecall({ name: agent.name, intro: agent.intro, instructions: agent.instructions, title, background, notes: this.#notes(sourceId).map(noteText), recent: recent(all, RECALL_BUDGET).map(line) }),
       }
     }
     const refs = (JSON.parse(run.experiences) as StoredRef[]).filter((ref) => !excluded.includes(ref.id) && this.#experienceHolds(ref, agent.id))
@@ -907,9 +908,10 @@ export class Store {
     )
   }
 
-  /** 依据的讨论还在、没有设为不外传，用到的经验也没有改动。 */
+  /** 依据的讨论还在、没有设为不外传，成员的设定和用到的经验也没有改动。 */
   #checkHolds(check: CheckRow): boolean {
     return check.sourceId !== null && this.thread(check.sourceId).sealed === 0 &&
+      this.agent(check.agentId).configVersion === check.configVersion &&
       (JSON.parse(check.experiences) as StoredRef[]).every((ref) => this.#experienceHolds(ref, check.agentId))
   }
 
