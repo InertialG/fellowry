@@ -197,8 +197,9 @@ export class Store {
 
   join(roomId: string, { agentId, ...input }: AgentInput & { agentId?: string }): Agent {
     return this.#tx(() => {
-      this.room(roomId)
-      const agent = agentId === undefined ? this.createAgent(input) : this.agent(agentId)
+      const { demo } = this.room(roomId)
+      // 在示例里新请的成员也属于示例，随示例一起删除。
+      const agent = agentId === undefined ? this.createAgent(input, demo) : this.agent(agentId)
       if (this.members(roomId).some((item) => item.id === agent.id)) throw new AppError(409, 'already_member', `${agent.name}已经在这个讨论里`)
       this.#run('INSERT INTO room_members (room_id, agent_id, joined_at) VALUES (?, ?, ?)', roomId, agent.id, Date.now())
       this.#touch(roomId)

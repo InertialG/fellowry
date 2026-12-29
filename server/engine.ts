@@ -169,8 +169,20 @@ export class Engine {
       quit.abort()
     }
     this.#live?.changed()
+    this.#tidy(roomId, members)
+  }
+
+  /** 用户从几支里挑中一支。 */
+  choose(forkId: string): void {
+    this.#store.choose(forkId)
+    const { roomId } = this.#store.fork(forkId)!
+    this.#tidy(roomId!, this.#store.members(roomId!))
+  }
+
+  /** 说完之后：更新公共记录，整理太长的主干。没开口的成员读过的内容也会并回，所以每位都看一下。 */
+  #tidy(roomId: string, members: readonly Agent[]): void {
     this.#record(roomId, members[0]!)
-    for (const id of spoken) void this.fold(id).catch(() => {})
+    for (const { id } of members) void this.fold(id).catch(() => {})
   }
 
   /** 从同一处分出几支，各往一个方向想，由用户挑一支并回。前面都在缓存里，多几支很便宜。 */
@@ -293,7 +305,7 @@ export class Engine {
   /** 一轮结束后更新公共记录。失败就留到下一轮一起整理。 */
   async #update(roomId: string, agent: Agent): Promise<void> {
     const pending = this.#store.unrecorded(roomId)
-    if (!pending || this.#closed) return
+    if (!pending || this.#closed || !this.#store.consented(agent)) return
     const result = await this.#call(this.#store.modelOf(agent).model, { kind: 'record', messages: toRecord(pending) }, new AbortController().signal)
     const change = 'error' in result ? undefined : acceptRecord(parseJson(result.text), pending.facts)
     if (!change || this.#closed) return

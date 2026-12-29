@@ -78,7 +78,7 @@ export function createApp(store: Store, engine: Engine, live: Live, staticDir: s
       return begin(id!, operationId, () => store.retry(id!, operationId))
     }],
     ['POST', /^\/api\/rooms\/([^/]+)\/stop$/, ([id]) => done(engine.stop(id!))],
-    ['POST', /^\/api\/forks\/([^/]+)\/choose$/, ([id]) => done(store.choose(id!))],
+    ['POST', /^\/api\/forks\/([^/]+)\/choose$/, ([id]) => done(engine.choose(id!))],
     ['POST', /^\/api\/forks\/([^/]+)\/branch$/, ([id], body) => engine.start(store.branchAtFork(id!, body.text('operationId', 100)))],
     ['POST', /^\/api\/forks\/([^/]+)\/pick$/, ([id], body) => {
       const operationId = body.text('operationId', 100)

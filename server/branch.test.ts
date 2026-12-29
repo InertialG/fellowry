@@ -93,6 +93,13 @@ test('一直不开口的成员，读到的内容攒多了就并回，不再每�
   assert.ok(!lastOf(calls.findLast((call) => call.kind === 'judge')!).includes('长'))
 })
 
+test('一直不开口的成员，记忆太长时也会自动整理', async () => {
+  const room = open('讨论', '甲', '乙')
+  answer = (call) => (call.kind === 'fold' ? `${nameOf(call)}的笔记` : undefined)
+  for (let index = 0; index < 40 && !store.trunk(idOf('乙')).some((item) => item.kind === 'note'); index++) await say(room, '长'.repeat(ABSORB * 4))
+  assert.equal(store.trunk(idOf('乙'))[0]!.output, '乙的笔记')
+})
+
 test('同一位成员同时在两个讨论里说话：互不影响，先后并回，并注明当时还不知道', async () => {
   const [a, b] = [open('A', '甲'), open('B', '甲')]
   const gates = { A: gate(), B: gate() }
@@ -174,14 +181,17 @@ test('请一位成员多想几种：从同一处分三支，挑中的并回，�
   const offered = forks(room, '甲')
   assert.deepEqual(offered.map((item) => [item.status, item.angle, item.base]), [['offered', '第一反应', 0], ['offered', '换条路', 0], ['offered', '唱反调', 0]])
   assert.deepEqual([said(room).length, store.trunk(idOf('甲')).length, forks(room, '乙').length], [1, 0, 0])
-  store.choose(offered[1]!.id)
+  engine.choose(offered[1]!.id)
   assert.deepEqual(said(room), ['用户：起个名字', '甲：想法2'])
   assert.deepEqual(forks(room, '甲').map((item) => item.status), ['dropped', 'merged', 'dropped'])
-  assert.throws(() => store.choose(offered[0]!.id), /不能再直接发出来/)
+  // 挑中的也会整理进公共记录。
+  await pause(1)
+  assert.match(lastOf(calls.findLast((call) => call.kind === 'record')!), /想法2/)
+  assert.throws(() => engine.choose(offered[0]!.id), /不能再直接发出来/)
 
   await say(room, '再来', '甲', true)
   await say(room, '算了')
-  assert.throws(() => store.choose(forks(room, '甲').find((item) => item.draft !== '' && item.status === 'dropped')!.id), /不能再直接发出来/)
+  assert.throws(() => engine.choose(forks(room, '甲').find((item) => item.draft !== '' && item.status === 'dropped')!.id), /不能再直接发出来/)
 })
 
 test('整理：笔记取代旧段落，期间并回的不受影响；忘掉笔记时原文一起删', async () => {
@@ -253,6 +263,7 @@ test('示例只建一次，用自己的成员，删除后不留痕迹', () => {
   const engineer = store.agents().find((item) => item.name === '阿拓')!
   assert.ok(store.trunk(engineer.id).some((item) => item.output.includes('丢数据')))
   assert.ok(!JSON.stringify(store.posts(room.id)).includes('丢数据'))
+  assert.equal(store.join(room.id, { name: '新来的' }).demo, 1)
   store.deleteDemo()
   assert.deepEqual([store.agents().map((item) => item.name), store.rooms().map((item) => item.id)], [['甲'], [mine.id]])
 })
@@ -318,7 +329,7 @@ test('先写好的一支被挑中后，还没写完的几支不能再挑', async
   answer = (call) => (call.kind === 'speak' ? gates[index++]!.promise : undefined)
   begin(room, '起个名字', '甲', true)
   gates[0]!.resolve('想法一'); await pause(5)
-  store.choose(forks(room, '甲').find((item) => item.status === 'offered')!.id)
+  engine.choose(forks(room, '甲').find((item) => item.status === 'offered')!.id)
   gates[1]!.resolve('想法二'); gates[2]!.resolve('想法三')
   await engine.idle()
   assert.deepEqual(forks(room, '甲').map((item) => item.status).toSorted(), ['dropped', 'dropped', 'merged'])
