@@ -638,14 +638,22 @@ test('早先整段存下的回答不会被自动取代，但会指出同一处�
   assert.deepEqual(store.describeExperiences().map((item) => [item.text, item.replacedBy, item.refinedBy]), [
     ['好的', null, learned.id], ['改过的说法', null, null], [learned.text, null, null],
   ])
+  // 归属不覆盖原来那位成员的，不能当作替代。
+  const yi = store.createAgent({ name: '乙' })
+  store.updateExperience(learned.id, { expectedVersion: 1, ownerId: yi.id })
+  assert.equal(store.describeExperiences().find((item) => item.id === raw.id)!.refinedBy, null)
+  store.updateExperience(learned.id, { expectedVersion: 2, ownerId: null })
+  assert.equal(store.describeExperiences().find((item) => item.id === raw.id)!.refinedBy, learned.id)
   store.updateExperience(raw.id, { expectedVersion: 1, enabled: false })
-  assert.equal(store.describeExperiences()[0]!.enabled, 0)
+  assert.equal(store.experience(raw.id).enabled, 0)
 })
 
 test('总结失败后自动再试，次数有限；余额不足这类失败不重试', async () => {
   const retryNow = () => { db.exec('UPDATE threads SET reflect_at = 1 WHERE reflect_at IS NOT NULL'); engine.sync() }
   const reflections = () => provider.all.filter((item) => item.call.kind === 'reflect')
-  await corrected()
+  // 内容超出一次总结的篇幅，新消息不改变这一批的范围。
+  send(a, '长'.repeat(13_000))
+  await provider.calls.at(-1)!.resolve('收到')
   await (await reflect(a)).reject()
   assert.ok(store.nextReflectionAt()! > Date.now())
   for (const count of [2, 3, 4]) {
@@ -659,6 +667,7 @@ test('总结失败后自动再试，次数有限；余额不足这类失败不�
   store.finishReflection(begun.id, { error: 'provider_balance', usage: null })
   assert.equal(store.nextReflectionAt(), null)
   // 有新的讨论后重新开始计。
+  await new Promise((resolve) => setTimeout(resolve, 5))
   send(a, '再问')
   await provider.calls.at(-1)!.resolve('答')
   await (await reflect(a)).reject()

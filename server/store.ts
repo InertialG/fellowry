@@ -256,6 +256,7 @@ export class Store {
               (SELECT max(seq) FROM messages WHERE thread_id = m.thread_id AND seq < m.seq AND agent_id IS NULL AND kind = 'chat'),
               (SELECT min(seq) FROM messages WHERE thread_id = m.thread_id AND seq > m.seq AND agent_id IS NULL AND kind = 'chat'))
             JOIN experiences e ON e.source_message_id = said.id AND e.origin = 'auto' AND e.enabled = 1 AND e.replaced_by IS NULL
+              AND (e.owner_id IS NULL OR e.owner_id = experiences.owner_id)
           WHERE m.id = experiences.source_message_id AND m.agent_id IS NOT NULL AND experiences.origin = 'user'
             AND trim(m.text) = trim(experiences.text) ORDER BY e.created_at DESC LIMIT 1) AS refinedBy
        FROM experiences ORDER BY owner_id IS NOT NULL, created_at, rowid`,
@@ -793,9 +794,10 @@ export class Store {
       if (!learned) {
         const error = 'error' in result ? result.error : 'malformed'
         this.#run(`UPDATE reflections SET status = 'failed', error = ? WHERE id = ?`, error, id)
+        // 有新消息就重新计次。不能按总结的范围计：内容太长分批时，范围不随新消息变化。
         const { count } = this.#get<{ count: number }>(
           `SELECT count(*) AS count FROM reflections WHERE thread_id = ? AND status = 'failed'
-           AND upto_seq = (SELECT upto_seq FROM reflections WHERE id = ?)`, row.threadId, id,
+           AND created_at >= (SELECT max(created_at) FROM messages WHERE thread_id = ?)`, row.threadId, row.threadId,
         )!
         const wait = HOPELESS.includes(error) ? undefined : REFLECT_RETRY_MS[count - 1]
         // 讨论已有新的计划时，以新的为准。
