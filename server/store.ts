@@ -225,7 +225,11 @@ export class Store {
   /** 成员在这个讨论里的经历一并删除。整理过的笔记里可能还有，由页面提醒。 */
   deleteRoom(id: string): void {
     this.#tx(() => {
-      this.room(id)
+      const { parentId, parentSeq } = this.room(id)
+      // 从这里分出去的讨论（包括再分出去的）带着同样的发言，读过这些的记忆就要删了，让成员在那边重新读一遍。
+      this.#run(`WITH RECURSIVE below(id) AS (SELECT id FROM rooms WHERE parent_id = ?1 UNION SELECT rooms.id FROM rooms JOIN below ON parent_id = below.id)
+        UPDATE room_members SET read_seq = 0, seen_state = 0 WHERE room_id IN below AND agent_id IN (SELECT agent_id FROM segments WHERE room_id = ?1)`, id)
+      this.#run('UPDATE rooms SET parent_id = ?, parent_seq = min(parent_seq, ?) WHERE parent_id = ?', parentId, parentSeq, id)
       for (const { agentId } of this.#all<{ agentId: string }>('SELECT DISTINCT agent_id AS agentId FROM segments WHERE room_id = ?', id)) this.#expire(agentId)
       this.#run('DELETE FROM segments WHERE room_id = ?', id)
       this.#run('DELETE FROM posts WHERE room_id = ?', id)
@@ -393,7 +397,8 @@ export class Store {
           others: this.members(roomId).filter((item) => item.id !== agentId),
         },
         changed: member.seenState !== room.state,
-        unread: this.posts(roomId).filter((item) => item.seq > member.readSeq && item.agentId !== agentId).map(toLine),
+        // 自己在这里说的已经在主干里；从别的讨论带过来的，原来那段记忆可能已经删了。
+        unread: this.posts(roomId).filter((item) => item.seq > member.readSeq && (item.agentId !== agentId || item.forkId === null)).map(toLine),
       })
       const parent = member.seenState === 0 && room.parentId ? this.#get<{ title: string }>('SELECT title FROM rooms WHERE id = ?', room.parentId)?.title : undefined
       return {

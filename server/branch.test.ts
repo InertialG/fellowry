@@ -338,6 +338,19 @@ test('公共记录还没整理完就另开讨论，剩下的在新讨论里接�
   slow.resolve('{"add":[],"drop":[]}')
 })
 
+test('删掉原来的讨论后，分出去的讨论里成员会重新读到带过来的发言', async () => {
+  const first = open('一', '甲')
+  await say(first, '口令是蓝鲸')
+  const second = store.branchRoom(first.id, 2, '二')
+  const third = store.branchRoom(second.id, 2, '三')
+  store.deleteRoom(second.id)
+  assert.deepEqual([store.room(third.id).parentId, store.room(third.id).parentSeq], [first.id, 2])
+  store.deleteRoom(first.id)
+  assert.equal(store.trunk(idOf('甲')).length, 0)
+  await say(third, '口令是什么')
+  assert.match(store.trunk(idOf('甲'))[0]!.input, /口令是蓝鲸[\s\S]*甲的回答[\s\S]*口令是什么/)
+})
+
 test('说到一半被停下，留下的部分也会整理', async () => {
   const room = open('讨论', '甲')
   answer = (call, onText) => {
