@@ -43,11 +43,12 @@ beforeEach(() => {
   store.invite(b.id, jia.id)
 })
 
-function send(thread: Thread, text: string, options: { operationId?: string; agent?: Agent; retryOf?: string } = {}) {
+function send(thread: Thread, text: string, options: { operationId?: string; agent?: Agent; retryOf?: string; lastSeq?: number } = {}) {
   const agent = store.agent((options.agent ?? jia).id)
   const turn = store.createTurn(thread.id, {
     operationId: options.operationId ?? randomUUID(),
     expectedVersion: store.thread(thread.id).turnVersion,
+    expectedLastSeq: options.lastSeq ?? store.threadDetail(thread.id).messages.length,
     targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
     ...(options.retryOf === undefined ? { text } : { retryOf: options.retryOf }),
   })
@@ -185,18 +186,18 @@ test('页面版本过旧时拒绝发送，且不留下消息', () => {
   const targets = [{ agentId: agent.id, configVersion: agent.configVersion }]
   const stale = store.thread(a.id).turnVersion
   store.updateBackground(a.id, { expectedVersion: stale, background: '新背景' })
-  assert.throws(() => store.createTurn(a.id, { operationId: '1', expectedVersion: stale, targets, text: '问' }), code('version_conflict'))
+  assert.throws(() => store.createTurn(a.id, { operationId: '1', expectedVersion: stale, expectedLastSeq: 0, targets, text: '问' }), code('version_conflict'))
   assert.throws(() => store.updateBackground(a.id, { expectedVersion: stale, background: 'x' }), code('version_conflict'))
   store.updateAgent(jia.id, { expectedVersion: 1, modelId: 'sim-detailed' })
   const now = store.thread(a.id).turnVersion
-  assert.throws(() => store.createTurn(a.id, { operationId: '2', expectedVersion: now, targets, text: '问' }), code('agent_changed'))
+  assert.throws(() => store.createTurn(a.id, { operationId: '2', expectedVersion: now, expectedLastSeq: 0, targets, text: '问' }), code('agent_changed'))
   assert.deepEqual(texts(a), [])
 })
 
 test('必须指定一位讨论内的成员', () => {
   const outsider = store.createAgent()
   assert.throws(() => send(a, '问', { agent: outsider }), code('not_a_member'))
-  const base = { operationId: 'x', expectedVersion: store.thread(a.id).turnVersion, text: '问' }
+  const base = { operationId: 'x', expectedLastSeq: 0, expectedVersion: store.thread(a.id).turnVersion, text: '问' }
   assert.throws(() => store.createTurn(a.id, { ...base, targets: [] }), code('one_target_required'))
   const both = [jia, outsider].map((agent) => ({ agentId: agent.id, configVersion: 1 }))
   assert.throws(() => store.createTurn(a.id, { ...base, targets: both }), code('one_target_required'))
@@ -241,4 +242,31 @@ test('重复邀请无副作用，不打断在途回答', async () => {
   await provider.calls[0]!.resolve('回答A')
   assert.equal(status(turn), 'done')
   assert.equal(store.threadDetail(a.id).members.length, 1)
+})
+
+test('预览之后有回答发布时拒绝发送，重新预览后可以发送', async () => {
+  send(a, '第一问', { operationId: 'op' })
+  const before = store.preview(a.id, { agentId: jia.id, text: '第二问' })
+  await provider.calls[0]!.resolve('回答一')
+  const after = store.preview(a.id, { agentId: jia.id, text: '第二问' })
+  assert.equal(after.turnVersion, before.turnVersion)
+  assert.throws(() => send(a, '第二问', { lastSeq: before.lastSeq }), code('history_changed'))
+  assert.deepEqual(texts(a), ['第一问', '回答一'])
+  // 同一操作的重复提交先去重，不受后来的消息影响。
+  assert.equal(send(a, '第一问', { operationId: 'op', lastSeq: 0 }).status, 'done')
+
+  send(a, '第二问', { lastSeq: after.lastSeq })
+  assert.equal(provider.calls[1]!.request.history.length, after.historyCount)
+})
+
+test('重发的预览不把原问题算进历史，并与实际发送一致', async () => {
+  send(a, '第一问')
+  await provider.calls[0]!.resolve('回答一')
+  const failed = send(a, '第二问')
+  await provider.calls[1]!.reject()
+  const preview = store.preview(a.id, { agentId: jia.id, retryOf: failed.id })
+  assert.equal(preview.historyCount, 2)
+  send(a, '', { retryOf: failed.id, lastSeq: preview.lastSeq })
+  assert.deepEqual(provider.calls[2]!.request.history.map((item) => item.text), ['第一问', '回答一'])
+  assert.equal(provider.calls[2]!.request.question, '第二问')
 })

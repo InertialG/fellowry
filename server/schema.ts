@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -78,8 +78,27 @@ CREATE TABLE runs (
 ) STRICT;
 `
 
+/**
+ * 占用数据库，保证同一文件只有一个服务进程，与端口无关。
+ * 借用 SQLite 在旁边的 .lock 文件上的独占锁：进程无论怎样退出，操作系统都会释放。
+ * 返回值须一直持有到进程结束。
+ */
+export function lockDatabase(path: string): DatabaseSync {
+  mkdirSync(dirname(path), { recursive: true })
+  closeSync(openSync(path, 'a'))
+  // 先解析符号链接，避免同一文件经不同路径得到两把锁。
+  const lock = new DatabaseSync(`${realpathSync(path)}.lock`)
+  try {
+    lock.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;')
+  } catch (error) {
+    lock.close()
+    if ((error as { errcode?: number }).errcode === 5) throw new Error('这个数据库正被另一个 Fellowry 进程使用')
+    throw error
+  }
+  return lock
+}
+
 export function openDatabase(path: string): DatabaseSync {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
   const db = new DatabaseSync(path)
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;')
   const { user_version } = db.prepare('PRAGMA user_version').get() as { user_version: number }

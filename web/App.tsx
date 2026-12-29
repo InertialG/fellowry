@@ -54,7 +54,7 @@ export function App() {
     event.preventDefault()
     void act(async () => {
       const thread = await api<{ id: string }>('POST', '/threads', { title })
-      setTitle('')
+      setTitle((current) => (current === title ? '' : current))
       location.hash = `thread/${thread.id}`
     })
   }

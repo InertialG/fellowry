@@ -14,7 +14,9 @@ export function MemberPage({ agent, state, act }: {
     event.preventDefault()
     void act(async () => {
       const { name, intro, instructions, modelId, version } = draft
-      setDraft(await api<Agent>('PATCH', `/agents/${agent.id}`, { name, intro, instructions, modelId, expectedVersion: version }))
+      const result = await api<Agent>('PATCH', `/agents/${agent.id}`, { name, intro, instructions, modelId, expectedVersion: version })
+      // 保存期间又有编辑时保留编辑内容，只更新版本。
+      setDraft((current) => (current === draft ? result : { ...current, version: result.version }))
       setSaved(true)
     })
   }

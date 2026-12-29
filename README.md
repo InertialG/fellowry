@@ -29,6 +29,7 @@ npm start        # http://127.0.0.1:4310
 ```sh
 npm run typecheck
 npm test
+npm run build && npm run test:ui   # 用本机 Chrome，或以 CHROME_PATH 指定 Chromium
 ```
 
 ## 代码

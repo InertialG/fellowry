@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
+import { clearSentDraft, setDraft, useDraft } from './drafts.ts'
 
 const REASONS: Record<string, string> = {
   user_stopped: '已停止，未发布回答。',
@@ -13,15 +14,14 @@ const REASONS: Record<string, string> = {
   empty_reply: '模型返回了空内容。',
 }
 
-/** 切换讨论时保留未发送的内容。 */
-const drafts = new Map<string, string>()
-
 export function ThreadPage({ id, state, act }: {
   id: string; state: State; act: (work: () => Promise<unknown>) => Promise<boolean>
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null)
   const [missing, setMissing] = useState(false)
-  const [text, setText] = useState(drafts.get(id) ?? '')
+  const draft = useDraft(id)
+  /** 正在确认重发的那一轮。 */
+  const [retryId, setRetryId] = useState('')
   const [chosen, setChosen] = useState('')
   const [sending, setSending] = useState(false)
   const [preview, setPreview] = useState<Preview | string | null>(null)
@@ -46,36 +46,46 @@ export function ThreadPage({ id, state, act }: {
   const turn = detail?.latestTurn ?? null
   const active = turn?.status === 'active'
   const unanswered = turn !== null && !active && turn.status !== 'done'
+  const retryOf = unanswered && turn.id === retryId ? turn.id : undefined
+  const text = draft.text.trim()
 
   useEffect(() => {
     setPreview(null)
     if (!target) return
     let current = true
     const timer = setTimeout(() => {
-      api<Preview>('POST', `/threads/${id}/preview`, { agentId: target.id, text }).then(
+      api<Preview>('POST', `/threads/${id}/preview`, {
+        agentId: target.id, ...(retryOf === undefined ? { text } : { retryOf }),
+      }).then(
         (value) => { if (current) setPreview(value) },
         (cause) => { if (current) setPreview(cause instanceof ApiError ? cause.message : null) },
       )
     }, 200)
     return () => { current = false; clearTimeout(timer) }
-  }, [id, target?.id, target?.configVersion, detail?.turnVersion, detail?.messages.length, text])
+  }, [id, target?.id, target?.configVersion, detail?.turnVersion, detail?.messages.length, text, retryOf])
 
   if (missing) return <p className="empty">找不到该讨论。</p>
   if (!detail) return <p className="empty">正在读取。</p>
 
   const change = (work: () => Promise<unknown>) => act(async () => { await work(); await load() })
-  const type = (value: string) => { drafts.set(id, value); setText(value) }
 
-  const send = async (input: { text: string } | { retryOf: string }) => {
-    if (!target || sending) return
-    const key = JSON.stringify([target.id, input])
+  // 只按已展示的预览发送，预览与页面内容不同步时等待更新。
+  const ready = typeof preview === 'object' && preview !== null && preview.agentId === target?.id &&
+    preview.turnVersion === detail.turnVersion && preview.lastSeq === detail.messages.length
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!ready || sending || (retryOf === undefined && !text)) return
+    const input = retryOf === undefined ? { text } : { retryOf }
+    const key = JSON.stringify([preview.agentId, input])
     if (operation.current.key !== key) operation.current = { key, id: crypto.randomUUID() }
     setSending(true)
     await change(async () => {
       try {
         await api<Turn>('POST', `/threads/${id}/turns`, {
-          ...input, operationId: operation.current.id, expectedVersion: detail.turnVersion,
-          targets: [{ agentId: target.id, configVersion: target.configVersion }],
+          ...input, operationId: operation.current.id,
+          expectedVersion: preview.turnVersion, expectedLastSeq: preview.lastSeq,
+          targets: [{ agentId: preview.agentId, configVersion: preview.configVersion }],
         })
       } catch (cause) {
         // 服务明确拒绝了，刷新到最新状态让用户确认后再发。
@@ -83,16 +93,12 @@ export function ThreadPage({ id, state, act }: {
         throw cause
       }
       operation.current = { key: '', id: '' }
-      if ('text' in input) type('')
+      if (retryOf === undefined) clearSentDraft(id, draft)
+      else setRetryId('')
     })
     setSending(false)
   }
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    if (text.trim()) void send({ text: text.trim() })
-  }
   const nameOf = (agentId: string) => state.agents.find((agent) => agent.id === agentId)?.name ?? '成员'
-  const ready = typeof preview === 'object' && preview !== null
 
   return (
     <article>
@@ -128,7 +134,7 @@ export function ThreadPage({ id, state, act }: {
         {unanswered && (
           <p role="status" className="status">
             {REASONS[turn.reason ?? ''] ?? '这次回答没有完成。'}
-            <button disabled={!target || sending} onClick={() => send({ retryOf: turn.id })}>重新发送上一个问题</button>
+            {retryOf === undefined && members.length > 0 && <button onClick={() => setRetryId(turn.id)}>重新发送上一个问题</button>}
           </p>
         )}
       </section>
@@ -145,8 +151,15 @@ export function ThreadPage({ id, state, act }: {
               ))}
             </fieldset>
           )}
-          <textarea aria-label="问题" rows={3} maxLength={20000} value={text} onChange={(event) => type(event.target.value)}
-            placeholder={active ? '补充要求。发送后，正在生成的回答会作废' : '写下问题'} />
+          {retryOf === undefined ? (
+            <textarea aria-label="问题" rows={3} maxLength={20000} value={draft.text} onChange={(event) => setDraft(id, event.target.value)}
+              placeholder={active ? '补充要求。发送后，正在生成的回答会作废' : '写下问题'} />
+          ) : (
+            <div aria-label="重新发送的问题" className="message mine">
+              <strong>重新发送</strong>
+              <p>{detail.messages.find((message) => message.id === turn?.questionId)?.text}</p>
+            </div>
+          )}
           {typeof preview === 'string' && <p className="error">{preview}</p>}
           {ready && (
             <p className="hint">
@@ -157,8 +170,17 @@ export function ThreadPage({ id, state, act }: {
             </p>
           )}
           <div className="row">
-            <button className="primary" disabled={!text.trim() || !ready || sending}>发送</button>
-            <span className="hint">测试时可在问题里写 [延迟 8] 或 [失败]。</span>
+            {retryOf === undefined ? (
+              <>
+                <button className="primary" disabled={!text || !ready || sending}>发送</button>
+                <span className="hint">测试时可在问题里写 [延迟 8] 或 [失败]。</span>
+              </>
+            ) : (
+              <>
+                <button className="primary" disabled={!ready || sending}>确认重新发送</button>
+                <button type="button" onClick={() => setRetryId('')}>取消</button>
+              </>
+            )}
           </div>
         </form>
       )}
@@ -181,7 +203,10 @@ function Background({ detail, active, change }: { detail: ThreadDetail; active: 
   // 版本也会因提问等操作递增。只要背景原文没变，就用最新版本保存，不算冲突。
   const version = detail.background === draft.base ? detail.turnVersion : draft.version
   const save = async () => {
-    if (await change(() => api('PATCH', `/threads/${detail.id}`, { background: draft.text, expectedVersion: version }))) setDraft(null)
+    if (await change(() => api('PATCH', `/threads/${detail.id}`, { background: draft.text, expectedVersion: version }))) {
+      // 保存期间又有编辑时继续编辑，以刚保存的内容为基准。
+      setDraft((current) => (current === draft ? null : current && { ...current, base: draft.text }))
+    }
   }
   return (
     <section aria-label="固定背景" className="stack">

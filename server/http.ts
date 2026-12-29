@@ -39,6 +39,7 @@ export function createApp(store: Store, engine: Engine, staticDir: string): Serv
       store.createTurn(id!, {
         operationId: body.text('operationId', 100),
         expectedVersion: body.integer('expectedVersion'),
+        expectedLastSeq: body.integer('expectedLastSeq'),
         targets: body.objects('targets').map((item) => ({
           agentId: item.text('agentId', 100), configVersion: item.integer('configVersion'),
         })),

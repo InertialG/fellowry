@@ -33,6 +33,8 @@ export type Turn = {
 export type TurnRequest = {
   operationId: string
   expectedVersion: number
+  /** 预览时讨论里最后一条消息的序号。发布回答不改变讨论版本，要靠它发现预览后多出的消息。 */
+  expectedLastSeq: number
   targets: { agentId: string; configVersion: number }[]
   /** 新问题的正文。重新发送时省略，改传 retryOf。 */
   text?: string
@@ -220,6 +222,7 @@ export class Store {
     const { history, omitted } = this.#selectHistory(thread, agent, question)
     const { provider, model: name } = model(agent.modelId)
     return {
+      turnVersion: thread.turnVersion, lastSeq: this.#lastSeq(threadId),
       agentId: agent.id, configVersion: agent.configVersion, provider, model: name,
       hasBackground: thread.background !== '',
       historyCount: history.length, omittedCount: omitted, firstHistoryId: history[0]?.id ?? null,
@@ -249,6 +252,9 @@ export class Store {
       }
 
       this.#checkVersion(thread, request.expectedVersion)
+      if (this.#lastSeq(threadId) !== request.expectedLastSeq) {
+        throw new AppError(409, 'history_changed', '讨论里有新的消息，请确认带入内容后再发送')
+      }
       const agent = this.#member(threadId, target.agentId)
       if (agent.configVersion !== target.configVersion) {
         throw new AppError(409, 'agent_changed', '该成员的工作说明或模型已改动，请确认后重新发送')
@@ -461,6 +467,10 @@ export class Store {
       id, threadId, threadId, agentId, runId, text, Date.now(),
     )
     return id
+  }
+
+  #lastSeq(threadId: string): number {
+    return this.#get<{ seq: number }>('SELECT coalesce(max(seq), 0) AS seq FROM messages WHERE thread_id = ?', threadId)!.seq
   }
 
   #isMember(threadId: string, agentId: string): boolean {
