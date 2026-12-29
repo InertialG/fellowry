@@ -103,6 +103,14 @@ CREATE TABLE trial_events (
   agent_id TEXT,
   data TEXT NOT NULL
 ) STRICT;
+`, `
+-- 用户已确认可以把内容发给哪个供应商，以及确认时看到的说明版本。
+CREATE TABLE provider_consents (
+  provider TEXT NOT NULL,
+  disclosure TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (provider, disclosure)
+) STRICT;
 `]
 
 /**

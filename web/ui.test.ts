@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { after, before, beforeEach, test } from 'node:test'
 import { chromium, type Browser, type Page, type Route } from 'playwright-core'
 import { start, tempDb } from '../server/test-server.ts'
@@ -383,4 +385,36 @@ test('回答按 Markdown 显示，不执行 HTML，也不加载外部图片', as
   assert.equal(await reply.locator('td').count(), 2)
   assert.equal(await reply.locator('img').count(), 0)
   assert.equal(await reply.locator('a[href^="javascript"]').count(), 0)
+})
+
+test('首次使用真实模型前显示发送说明，同意后才能发送，再次发送不再询问', async (t) => {
+  const bodies: string[] = []
+  const deepseek = createServer(async (request, response) => {
+    let body = ''
+    for await (const chunk of request) body += chunk
+    bodies.push(body)
+    response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: `真实回答${bodies.length}` } }] }))
+  })
+  await new Promise<void>((resolve) => deepseek.listen(0, '127.0.0.1', resolve))
+  t.after(() => { deepseek.closeAllConnections(); deepseek.close() })
+  const { port } = deepseek.address() as AddressInfo
+  const server = await start(t, tempDb(t), { DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_BASE_URL: `http://127.0.0.1:${port}` })
+  await page.goto(server.url)
+
+  await newThread('讨论')
+  await page.getByRole('button', { name: /邀请新成员/ }).click()
+  await question().fill('问题一')
+  await page.getByText('首次使用 DeepSeek 前请确认').waitFor()
+  assert.equal(await sendButton().isDisabled(), true)
+  await page.getByRole('button', { name: '同意发送给 DeepSeek' }).click()
+  await page.getByText('将发给成员 1（DeepSeek，deepseek-flash）').waitFor()
+  assert.equal(await page.getByText('这是模拟模型').count(), 0)
+  assert.equal(bodies.length, 0)
+  await sendButton().click()
+  await page.getByText('真实回答1').waitFor()
+
+  await question().fill('问题二')
+  await sendButton().click()
+  await page.getByText('真实回答2').waitFor()
+  assert.equal(await page.getByText('首次使用 DeepSeek 前请确认').count(), 0)
 })

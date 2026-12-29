@@ -84,6 +84,9 @@ label.row { white-space: nowrap; }
 .ask textarea { flex: 1; field-sizing: content; min-height: 46px; max-height: 30dvh; padding: 10px 12px; resize: none; }
 .ask button { height: 46px; padding: 0 18px; }
 .composer .message.mine { max-height: 30dvh; overflow-y: auto; }
+.consent { max-height: 50dvh; overflow-y: auto; border: 1px solid var(--accent); border-radius: 8px; padding: 10px 14px; font-size: 14px; }
+.consent p { margin: 0 0 8px; }
+.consent a { margin-right: 14px; }
 .unread { position: absolute; bottom: calc(100% + 10px); left: 50%; translate: -50%; background: var(--page); border-color: var(--accent); color: var(--accent); }
 .pulse { width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: pulse 1.2s ease-in-out infinite alternate; }
 @keyframes pulse { to { opacity: .2; } }

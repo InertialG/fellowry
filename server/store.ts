@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { next } from '../core/controller.ts'
 import { buildRequest, type ModelRequest } from '../core/request.ts'
-import { MODELS, estimateTokens, type ModelResult } from './provider.ts'
+import { SIMULATED_MODELS, estimateTokens, type ModelProfile, type ModelResult, type ProviderFailure, type Usage } from './provider.ts'
 
 /** 单次请求的输入上限（估算 token）。固定背景、工作说明和当前问题优先，余量给最近的消息。 */
 export const INPUT_BUDGET = 8000
@@ -75,8 +75,11 @@ type RunRow = {
 
 export class Store {
   readonly #db: DatabaseSync
-  constructor(db: DatabaseSync) {
+  /** 当前可用的模型，第一个是新成员的默认选择。 */
+  readonly models: readonly ModelProfile[]
+  constructor(db: DatabaseSync, models: readonly ModelProfile[] = SIMULATED_MODELS) {
     this.#db = db
+    this.models = models
   }
 
   #all<T>(sql: string, ...params: SQLInputValue[]): T[] {
@@ -123,7 +126,7 @@ export class Store {
     this.#run(
       'INSERT INTO agents (id, name, intro, instructions, model_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       id, input.name ?? `成员 ${count + 1}`, input.intro ?? '', input.instructions ?? '',
-      model(input.modelId ?? MODELS[0]!.id).id, Date.now(),
+      this.#model(input.modelId ?? this.models[0]!.id).id, Date.now(),
     )
     return this.agent(id)
   }
@@ -137,7 +140,8 @@ export class Store {
         throw new AppError(409, 'version_conflict', '成员资料已被改动，请刷新后再编辑', { currentVersion: old.version })
       }
       const instructions = input.instructions ?? old.instructions
-      const modelId = model(input.modelId ?? old.modelId).id
+      // 原来的模型可能已停用，此时仍可只改其他资料。
+      const modelId = input.modelId === undefined || input.modelId === old.modelId ? old.modelId : this.#model(input.modelId).id
       const configChanged = instructions !== old.instructions || modelId !== old.modelId
       this.#run(
         `UPDATE agents SET name = ?, intro = ?, instructions = ?, model_id = ?,
@@ -377,10 +381,14 @@ export class Store {
       .map((item) => ({ ...item, tokens: estimateTokens(experienceText(item)), selected: !input.excluded?.includes(item.id) }))
     const { history, omitted, experienceTokens, problem } =
       this.#selectInput(thread, agent, question, experiences.filter((item) => item.selected))
-    const { provider, model: name } = model(agent.modelId)
+    const { provider, model: name, disclosure } = this.#model(agent.modelId)
     return {
       turnVersion: thread.turnVersion, lastSeq: this.#lastSeq(threadId),
       agentId: agent.id, configVersion: agent.configVersion, provider, model: name,
+      /** 内容是否会发到外部。 */
+      external: disclosure !== null,
+      /** 首次发给该供应商前须由用户确认的说明，已确认则为空。 */
+      disclosure: this.#consented(agent) ? null : disclosure,
       hasBackground: thread.background !== '',
       historyCount: history.length, omittedCount: omitted, firstHistoryId: history[0]?.id ?? null,
       experiences, experienceTokens, experienceBudget: EXPERIENCE_BUDGET,
@@ -420,6 +428,9 @@ export class Store {
       const agent = this.#member(threadId, target.agentId)
       if (agent.configVersion !== target.configVersion) {
         throw new AppError(409, 'agent_changed', '该成员的工作说明或模型已改动，请确认后重新发送')
+      }
+      if (!this.#consented(agent)) {
+        throw new AppError(409, 'consent_required', '请先确认可以把内容发给这家模型供应商')
       }
       const retried = request.retryOf === undefined ? undefined : this.#retryQuestion(threadId, request.retryOf)
       const experiences = this.listExperiences().filter((item) => request.experiences.some((ref) => ref.id === item.id))
@@ -472,6 +483,28 @@ export class Store {
     })
   }
 
+  // ---- 模型供应商 ----
+
+  /** 记下用户同意把内容发给该供应商。disclosure 是用户看到的说明版本。 */
+  consent(provider: string, disclosure: string): void {
+    if (!this.models.some((item) => item.provider === provider && item.disclosure?.version === disclosure)) {
+      throw new AppError(409, 'disclosure_changed', '供应商说明已更新，请查看后再确认')
+    }
+    this.#run('INSERT OR IGNORE INTO provider_consents (provider, disclosure, at) VALUES (?, ?, ?)', provider, disclosure, Date.now())
+  }
+
+  #consented(agent: Agent): boolean {
+    const { provider, disclosure } = this.#model(agent.modelId)
+    return disclosure === null ||
+      this.#get('SELECT 1 FROM provider_consents WHERE provider = ? AND disclosure = ?', provider, disclosure.version) !== undefined
+  }
+
+  #model(id: string): ModelProfile {
+    const profile = this.models.find((item) => item.id === id)
+    if (!profile) throw new AppError(422, 'unknown_model', '这位成员的模型目前不可用，请到成员页改选')
+    return profile
+  }
+
   // ---- 执行 ----
 
   queuedRuns(): string[] {
@@ -491,15 +524,15 @@ export class Store {
       this.#run('UPDATE turns SET replies = replies + 1 WHERE id = ?', run.turnId)
 
       const agent = this.agent(run.agentId)
-      const text = (id: string) => this.#get<{ text: string; author: string | null }>(
-        'SELECT m.text, a.name AS author FROM messages m LEFT JOIN agents a ON a.id = m.agent_id WHERE m.id = ?', id,
+      const text = (id: string) => this.#get<{ text: string; author: string | null; agentId: string | null }>(
+        'SELECT m.text, a.name AS author, m.agent_id AS agentId FROM messages m LEFT JOIN agents a ON a.id = m.agent_id WHERE m.id = ?', id,
       )!
       const request = buildRequest({
         agentName: agent.name,
         instructions: agent.instructions,
         background: this.thread(run.threadId).background,
         experiences: (JSON.parse(run.experiences) as StoredRef[]).map((ref) => experienceText(this.experience(ref.id))),
-        messages: (JSON.parse(run.historyIds) as string[]).map(text),
+        messages: (JSON.parse(run.historyIds) as string[]).map(text).map((item) => ({ ...item, own: item.agentId === agent.id })),
         question: text(run.questionId).text,
       })
       return { model: run.model, request }
@@ -511,10 +544,11 @@ export class Store {
     return this.#tx(() => {
       const run = this.#runRow(runId)
       if (run?.status === 'done') return 'duplicate'
+      // 回答作废也可能已计费，用量照记。
+      if (run) this.#recordUsage(runId, result.usage)
       if (run?.status !== 'running' || this.#dropIfOutdated(run)) return 'stale'
       this.#run(
-        `UPDATE runs SET status = 'done', finished_at = ?, input_tokens = ?, output_tokens = ? WHERE id = ?`,
-        Date.now(), result.usage?.input ?? null, result.usage?.output ?? null, runId,
+        `UPDATE runs SET status = 'done', finished_at = ? WHERE id = ?`, Date.now(), runId,
       )
       this.#insertMessage(run.threadId, result.text, run.agentId, runId)
       this.#record('answered', run.threadId, run.agentId, { turnId: run.turnId })
@@ -524,9 +558,10 @@ export class Store {
   }
 
   /** 供应商失败、超时或返回空内容。不自动重试。 */
-  fail(runId: string, error: 'timeout' | 'provider_error' | 'empty_reply'): void {
+  fail(runId: string, error: 'timeout' | 'empty_reply' | ProviderFailure, usage: Usage | null = null): void {
     this.#tx(() => {
       const run = this.#runRow(runId)
+      if (run) this.#recordUsage(runId, usage)
       if (run?.status !== 'running') return
       this.#run(`UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`, error, Date.now(), runId)
       this.#run(`UPDATE turns SET status = 'failed', reason = ? WHERE id = ? AND status = 'active'`, error, run.turnId)
@@ -534,6 +569,11 @@ export class Store {
   }
 
   // ---- 内部 ----
+
+  /** 供应商没有给出用量时保持为空，表示未知。 */
+  #recordUsage(runId: string, usage: Usage | null): void {
+    if (usage) this.#run('UPDATE runs SET input_tokens = ?, output_tokens = ? WHERE id = ?', usage.input, usage.output, runId)
+  }
 
   /**
    * 递增讨论版本，并终止仍在进行的一轮。凡是会让在途回答过期的改动都走这里。
@@ -562,7 +602,7 @@ export class Store {
       replies: turn.replies, decisions: 0, last: { kind: last },
     })
     if (step.do === 'reply') {
-      const { provider, model: name } = model(this.agent(step.agentId).modelId)
+      const { provider, model: name } = this.#model(this.agent(step.agentId).modelId)
       this.#run(
         `INSERT INTO runs (id, turn_id, step, agent_id, config_version, provider, model, status)
          VALUES (?, ?, (SELECT count(*) + 1 FROM runs WHERE turn_id = ?), ?, ?, ?, ?, 'queued')`,
@@ -748,10 +788,4 @@ function isAvailable(experience: Experience, agentId: string): boolean {
 function sameRefs(a: ExperienceRef[], b: ExperienceRef[]): boolean {
   const key = (refs: ExperienceRef[]) => refs.map((ref) => `${ref.id}:${ref.version}`).sort().join()
   return key(a) === key(b)
-}
-
-function model(id: string) {
-  const profile = MODELS.find((item) => item.id === id)
-  if (!profile) throw new AppError(422, 'unknown_model', '未知的模型配置')
-  return profile
 }

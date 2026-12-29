@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { api, ApiError, LoginExpired, type Act, type Preview, type State, type ThreadDetail, type Turn } from './api.ts'
+import { Consent } from './consent.tsx'
 import { clearSentDraft, setDraft, useDraft } from './drafts.ts'
 import { DeleteThread, ExperienceEditor, ProvidedList, scopeLabel } from './experiences.tsx'
 import { hasMouse, Menu, PageBar, Reply } from './ui.tsx'
@@ -15,6 +16,11 @@ const REASONS: Record<string, string> = {
   server_restarted: '服务重启，这次回答中断。',
   timeout: '等待模型超时。',
   provider_error: '模型服务返回错误。',
+  provider_auth: '模型服务不接受当前密钥，需检查服务器上的配置。',
+  provider_balance: '模型服务账户余额不足，充值后可重新发送。',
+  provider_busy: '模型服务繁忙，请稍后重新发送。',
+  provider_unreachable: '与模型服务的连接失败或中断。',
+  content_filtered: '模型服务的内容审核拦下了这次回答。',
   empty_reply: '模型返回了空内容。',
 }
 
@@ -144,7 +150,7 @@ export function ThreadPage({ id, messageId, state, act }: {
 
   // 只按已展示的预览发送，预览与页面内容不同步时等待更新。
   const preview = previewed?.key === previewKey ? previewed.value : null
-  const ready = detail !== null && typeof preview === 'object' && preview !== null && preview.problem === null &&
+  const ready = detail !== null && typeof preview === 'object' && preview !== null && preview.problem === null && preview.disclosure === null &&
     preview.turnVersion === detail.turnVersion && preview.lastSeq === detail.messages.length &&
     // 服务端可能已有页面还没显示的经验，等清单一致再允许发送。
     sameItems(preview.experiences, applicable)
@@ -152,7 +158,7 @@ export function ThreadPage({ id, messageId, state, act }: {
   const shown = previewed?.context === previewContext ? previewed.value : null
   const shownPreview = typeof shown === 'object' ? shown : null
   const problem = typeof shown === 'string' ? shown : shown?.problem
-  const canSend = shownPreview !== null && !problem && !sending && queued === null && (retryOf !== undefined || text !== '')
+  const canSend = shownPreview !== null && !problem && shownPreview.disclosure === null && !sending && queued === null && (retryOf !== undefined || text !== '')
 
   // 正文预览跟上后，把等待中的发送发出去。说明有变化就停下，让用户看过再发。
   useEffect(() => {
@@ -330,12 +336,16 @@ export function ThreadPage({ id, messageId, state, act }: {
           {changed && <p role="alert" className="error">要带入的内容刚有变化，还没有发送。请看过下面的说明再发。</p>}
           {target && <CarryIn state={state} items={applicable} excluded={excluded} disabled={sending || queued !== null}
             preview={shownPreview} onChange={(ids) => setExclusion({ agentId: target.id, ids })} />}
-          {shownPreview && !problem && (
+          {shownPreview?.disclosure && (
+            <Consent provider={shownPreview.provider} disclosure={shownPreview.disclosure} act={act} onAgreed={() => setPreviewAttempt((attempt) => attempt + 1)} />
+          )}
+          {shownPreview && !problem && !shownPreview.disclosure && (
             <p className="hint">
               将发给{target?.name}（{shownPreview.provider}，{shownPreview.model}），带入
               {shownPreview.hasBackground ? '固定背景、' : ''}此前 {shownPreview.historyCount} 条消息、{shownPreview.experiences.filter((item) => item.selected).length} 条经验
               {shownPreview.omittedCount > 0 && `，最早的 ${shownPreview.omittedCount} 条因过长未带入`}。
-              目前是模拟模型，内容不会发给任何模型供应商。
+              {!shownPreview.external && '这是模拟模型，内容不会发给任何模型供应商。'}
+              {!shownPreview.external && state.models.some((item) => item.disclosure) && <a href={`#member/${shownPreview.agentId}`}>改用真实模型</a>}
             </p>
           )}
         </form>
@@ -352,7 +362,7 @@ const sameItems = (a: State['experiences'], b: State['experiences']) =>
 /** 发送前说明里除问题正文以外的内容。 */
 const summaryOf = (preview: Preview) => JSON.stringify([
   preview.agentId, preview.configVersion, preview.provider, preview.model, preview.turnVersion, preview.lastSeq,
-  preview.hasBackground, preview.historyCount, preview.omittedCount,
+  preview.hasBackground, preview.historyCount, preview.omittedCount, preview.external, preview.disclosure,
   preview.experiences.map((item) => [item.id, item.version, item.selected]),
 ])
 

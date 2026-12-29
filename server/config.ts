@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import type { AccessConfig } from './access.ts'
+import { DEEPSEEK_URL } from './deepseek.ts'
 
 export type Config = {
   database: string
@@ -10,6 +11,8 @@ export type Config = {
   publicHostname: string | null
   /** 为空时不核对身份，仅允许纯本机使用。 */
   access: AccessConfig | null
+  /** 为空时只能使用模拟模型。 */
+  deepseek: { apiKey: string; baseUrl: string } | null
 }
 
 const ACCESS_NAMES = 'FELLOWRY_ACCESS_TEAM_URL、FELLOWRY_ACCESS_AUD 和 FELLOWRY_ACCESS_EMAILS'
@@ -40,7 +43,20 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
   }
 
   const database = value('FELLOWRY_DB') ?? fileURLToPath(new URL('../data/fellowry.db', import.meta.url))
-  return { database, port, host, publicHostname, access }
+  const apiKey = value('DEEPSEEK_API_KEY')?.trim() || undefined
+  // 报错时不带出密钥内容。
+  if (apiKey !== undefined && !/^[\x21-\x7e]+$/.test(apiKey)) throw new Error('DEEPSEEK_API_KEY 含有空白或非 ASCII 字符')
+  const deepseek = apiKey === undefined ? null : { apiKey, baseUrl: deepseekUrl(value('DEEPSEEK_BASE_URL')) }
+  return { database, port, host, publicHostname, access, deepseek }
+}
+
+/** 地址固定为官方接口，只允许测试时改到本机的假服务。 */
+function deepseekUrl(value: string | undefined): string {
+  if (value === undefined) return DEEPSEEK_URL
+  const url = URL.parse(value)
+  if (url?.origin === DEEPSEEK_URL && url.pathname === '/') return DEEPSEEK_URL
+  if (url?.protocol === 'http:' && LOOPBACK.has(url.hostname) && url.pathname === '/') return url.origin
+  throw new Error('DEEPSEEK_BASE_URL 只能是官方地址，或测试用的本机 http 地址')
 }
 
 function httpsUrl(name: string, value: string): URL {
