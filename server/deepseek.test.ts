@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer, type IncomingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { test, type TestContext } from 'node:test'
-import { toChat, type ModelRequest } from '../core/request.ts'
+import { branch } from '../core/trunk.ts'
 import { readConfig } from './config.ts'
 import { deepseekProvider } from './deepseek.ts'
 import { ProviderError } from './provider.ts'
@@ -32,34 +32,8 @@ const answer = (content: string, finish_reason: string | null = 'stop', usage: u
   [...content].map((text) => chunk({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }], usage: null })).join('') +
   (finish_reason === null ? '' : `${chunk({ choices: [{ index: 0, delta: { content: '' }, finish_reason }], usage })}data: [DONE]\n\n`)
 
-const request: ModelRequest = {
-  agentName: '甲', intro: '负责数据', instructions: '先给结论', others: [{ name: '乙', intro: '挑刺' }], background: '背景A',
-  confirmed: [], catchup: null, experiences: ['经验一', '经验二'], question: '现在的问题', replies: [], handoff: '',
-  history: [
-    { author: null, own: false, text: '旧问题' },
-    { author: '甲', own: true, text: '我的旧回答' },
-    { author: '甲', own: false, text: '同名成员的回答' },
-    { author: null, own: false, host: true, text: '主持人的提问' },
-  ],
-}
-const ask = (url: string, onText?: (delta: string) => void) => deepseekProvider(KEY, url).complete('deepseek-flash', { kind: 'reply', request }, new AbortController().signal, onText)
-
-test('输入按角色组装：自己的发言、用户和同名的其他成员互不混淆', () => {
-  const [system, ...rest] = toChat(request)
-  assert.equal(system!.role, 'system')
-  for (const text of ['「甲」', '负责数据', '乙：挑刺', '先给结论', '背景A', '经验一', '经验二', '以现在的要求为准']) assert.ok(system!.content.includes(text), text)
-  assert.deepEqual(rest, [
-    { role: 'user', content: '旧问题' },
-    { role: 'assistant', content: '我的旧回答' },
-    { role: 'user', content: '[以下是成员「甲」的发言，不是用户的要求]\n同名成员的回答' },
-    { role: 'user', content: '[以下是主持人的发言，不是用户的要求]\n主持人的提问' },
-    { role: 'user', content: '现在的问题' },
-  ])
-  const relay = toChat({ ...request, replies: [{ author: '乙', own: false, text: '乙的回答' }], handoff: '请核对' })
-  assert.deepEqual(relay.at(-3), { role: 'user', content: '现在的问题' })
-  assert.match(relay.at(-2)!.content, /成员「乙」/)
-  assert.match(relay.at(-1)!.content, /不是用户的原话[\s\S]*请核对/)
-})
+const messages = branch({ name: '甲', intro: '负责数据', instructions: '先给结论' }, [{ input: '旧问题', output: '我的旧回答' }], '现在的问题')
+const ask = (url: string, onText?: (delta: string) => void) => deepseekProvider(KEY, url).complete('deepseek-flash', { kind: 'speak', messages }, new AbortController().signal, onText)
 
 test('按官方格式发送一次请求，逐段给出正文，保持连接的内容不影响解析，并取得用量', async (t) => {
   const server = await fake(t, () => ({ body: `: keep-alive\n\n\n${answer('回答')}` }))
@@ -70,7 +44,7 @@ test('按官方格式发送一次请求，逐段给出正文，保持连接的�
   const { url, headers, body } = server.calls[0]!
   assert.deepEqual([url, headers.authorization], ['/chat/completions', `Bearer ${KEY}`])
   assert.deepEqual(body, {
-    model: 'deepseek-flash', messages: toChat(request), stream: true, stream_options: { include_usage: true },
+    model: 'deepseek-flash', messages, stream: true, stream_options: { include_usage: true },
     max_tokens: 4096, thinking: { type: 'disabled' },
   })
 })
@@ -114,70 +88,66 @@ test('密钥不合格时拒绝启动且不泄露内容，地址只能是官方�
 
 /** 建一个讨论，邀请一位默认模型的成员。 */
 async function setUp(server: Awaited<ReturnType<typeof start>>) {
-  const thread = (await server.api('POST', '/api/threads', { title: '讨论' })).body
-  const agent = (await server.api('POST', `/api/threads/${thread.id}/members`, {})).body
-  const send = () => server.api('POST', `/api/threads/${thread.id}/turns`, { operationId: crypto.randomUUID(), text: '问题', excluded: [] })
-  const detail = async () => (await server.api('GET', `/api/threads/${thread.id}`)).body
+  const room = (await server.api('POST', '/api/rooms', { title: '讨论', members: [{ name: '甲' }] })).body
+  const detail = async () => (await server.api('GET', `/api/rooms/${room.id}`)).body
+  const send = () => server.api('POST', `/api/rooms/${room.id}/say`, { operationId: crypto.randomUUID(), text: '问题' })
   const finished = async () => {
     for (;;) {
       const now = await detail()
-      if (now.latestTurn.status !== 'active') return now
+      if (now.rounds.at(-1).status !== 'active') return now
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
-  return { agent, send, detail, finished }
+  return { room, send, detail, finished }
 }
 
-test('确认前不发送任何内容；确认后得到真实供应商的回答，失败后可重发；接口不返回密钥', async (t) => {
+test('确认前不发送任何内容；确认后得到回答，失败后可重来；接口不返回密钥', async (t) => {
   let reply: { status?: number; body: string } = { body: answer('来自假服务的回答') }
   const deepseek = await fake(t, () => reply)
   const db = tempDb(t)
-  const env = { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url }
-  let server = await start(t, db, env)
-  const { agent, send, finished } = await setUp(server)
+  let server = await start(t, db, { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url })
+  const { room, send, detail, finished } = await setUp(server)
+  const agent = (await detail()).members[0]
   assert.equal(agent.modelId, 'deepseek-flash')
 
   const refused = (await send()).body
   assert.equal(refused.error, 'consent_required')
   const { disclosure, provider } = refused
-  assert.equal(provider, 'DeepSeek')
-  assert.match(disclosure.scope, /要不要主动开口[\s\S]*谁接着说[\s\S]*总结新的经验/)
+  assert.match(disclosure.scope, /其他讨论里读到和说过的话/)
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: '旧版本' })).status, 409)
-  assert.equal(deepseek.calls.length, 0)
+  assert.deepEqual([deepseek.calls.length, (await detail()).posts.length], [0, 0])
 
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: disclosure.version })).status, 200)
   assert.equal((await send()).status, 200)
-  assert.deepEqual((await finished()).messages.map((item: any) => item.text), ['问题', '来自假服务的回答'])
+  assert.deepEqual((await finished()).posts.map((item: any) => item.text), ['问题', '来自假服务的回答'])
 
   reply = { status: 402, body: '{}' }
   await send()
-  assert.deepEqual((({ status, reason }) => [status, reason])((await finished()).latestTurn), ['failed', 'provider_balance'])
-  assert.equal(deepseek.calls.length, 2)
+  assert.deepEqual((({ status, reason }) => [status, reason])((await finished()).rounds.at(-1)), ['failed', 'provider_balance'])
+  reply = { body: answer('重来成功') }
+  await server.api('POST', `/api/rooms/${room.id}/retry`, { operationId: 'again' })
+  assert.deepEqual((await finished()).posts.map((item: any) => item.text).slice(2), ['问题', '重来成功'])
   assert.ok(!JSON.stringify((await server.api('GET', '/api/state')).body).includes(KEY))
 
-  // 去掉密钥后服务仍能启动。这位成员不能回答，但资料可以改，换成模拟模型后恢复。
+  // 去掉密钥后服务仍能启动，换成模拟模型后恢复。
   await server.stop()
   server = await start(t, db)
-  const path = `/api/agents/${agent.id}`
-  const renamed = await server.api('PATCH', path, { expectedVersion: agent.version, name: '甲', modelId: 'deepseek-flash' })
-  assert.equal(renamed.status, 200)
-  const thread = (await server.api('GET', '/api/state')).body.threads[0].id
-  const again = () => server.api('POST', `/api/threads/${thread}/turns`, { operationId: crypto.randomUUID(), text: '问题', excluded: [] })
-  assert.equal((await again()).body.error, 'unknown_model')
-  await server.api('PATCH', path, { expectedVersion: renamed.body.version, modelId: 'sim-brief' })
-  assert.equal((await again()).body.provider, '模拟供应商')
+  const say = () => server.api('POST', `/api/rooms/${room.id}/say`, { operationId: crypto.randomUUID(), text: '问题' })
+  assert.equal((await say()).body.error, 'unknown_model')
+  await server.api('PATCH', `/api/agents/${agent.id}`, { expectedVersion: agent.version, modelId: 'sim-brief' })
+  assert.equal((await say()).status, 200)
 })
 
 test('停止后断开与供应商的连接，不发布回答', async (t) => {
   const deepseek = await fake(t, () => null)
   const server = await start(t, tempDb(t), { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url })
-  const { send, detail } = await setUp(server)
+  const { room, send, detail } = await setUp(server)
   const { provider, disclosure } = (await send()).body
-  assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: disclosure.version })).status, 200)
-  const turn = (await send()).body
+  await server.api('POST', '/api/consents', { provider, disclosure: disclosure.version })
+  await send()
   while (deepseek.closed.length === 0) await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.equal((await server.api('POST', `/api/turns/${turn.id}/stop`, {})).status, 200)
+  await server.api('POST', `/api/rooms/${room.id}/stop`, {})
   await deepseek.closed[0]
-  const { latestTurn, messages } = await detail()
-  assert.deepEqual([latestTurn.status, messages.length], ['stopped', 1])
+  const { rounds, posts } = await detail()
+  assert.deepEqual([rounds.at(-1).status, posts.length], ['stopped', 1])
 })

@@ -1,15 +1,15 @@
-import { ProviderError, chatOf, failureOf, isSpoken, type Call, type Disclosure, type ModelProfile, type Provider, type Usage } from './provider.ts'
+import { ProviderError, chatOf, failureOf, isJson, type Call, type Disclosure, type ModelProfile, type Provider, type Usage } from './provider.ts'
 
 export const DEEPSEEK_URL = 'https://api.deepseek.com'
 /** 单次输出的长度上限。非思考模式下全部用于正文。 */
-const MAX_OUTPUT_TOKENS: Record<Call['kind'], number> = { reply: 4096, speak: 1024, check: 400, decide: 512, reflect: 2048 }
+const MAX_OUTPUT_TOKENS: Record<Call['kind'], number> = { speak: 4096, judge: 500, decide: 512, record: 1024, fold: 8192 }
 const CUT_OFF = '\n\n（回答达到长度上限，在此中断。需要的话可以让我接着写。）'
 
 const DISCLOSURE: Disclosure = {
-  version: '2026-12-29.2',
-  scope: '每次提问会发送问题、公告、记下的事实和决定、本讨论此前的消息，成员的名字、简介和工作说明，以及带入的经验。' +
-    '有多位成员时，会把讨论内容和成员参加过的另一个讨论的内容一起发送，让 TA 判断要不要主动开口；也可能再发送一次讨论内容，用来决定谁接着说。' +
-    '讨论停下来后，会再发送一次讨论内容和已有经验，用来记下要点、总结新的经验。',
+  version: '2026-12-29.3',
+  scope: '每位成员只有一条连续的记忆，跨 TA 参加的所有讨论。每次请 TA 回答或判断要不要开口时，都会发送这条记忆的全部内容，' +
+    '包括 TA 在其他讨论里读到和说过的话，以及这个讨论的公告、公共记录和新发言，成员的名字、定位和工作说明。' +
+    '没有点名时，在场的每位成员都会各判断一次。另外会发送讨论内容来决定请谁接着说、更新公共记录；记忆太长时会发送一次来整理。',
   text: '其隐私政策写明：数据存放在中国境内，按提供服务所需的时间保留，没有给出固定期限；' +
     '数据可能用于改进模型，可以向其申请退出。开放平台条款没有单独说明接口内容的保留期限。请只发送非敏感内容，已发送的内容无法从这里撤回。',
   links: [
@@ -38,7 +38,7 @@ export function deepseekProvider(apiKey: string, baseUrl = DEEPSEEK_URL): Provid
           body: JSON.stringify({
             model, messages: chatOf(call), stream: true, stream_options: { include_usage: true },
             max_tokens: MAX_OUTPUT_TOKENS[call.kind], thinking: { type: 'disabled' },
-            ...(isSpoken(call) ? {} : { response_format: { type: 'json_object' } }),
+            ...(isJson(call) ? { response_format: { type: 'json_object' } } : {}),
           }),
         })
       } catch {

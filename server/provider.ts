@@ -1,8 +1,6 @@
-import { toCheck, toSpeech, type CheckRequest, type SpeakRequest } from '../core/raise.ts'
 import { toDecision, type DecideRequest } from '../core/decide.ts'
-import { toReflection, type ReflectRequest } from '../core/reflect.ts'
-import { toChat, type ChatMessage, type ModelRequest } from '../core/request.ts'
 import { estimateTokens } from '../core/text.ts'
+import { SILENT, type ChatMessage } from '../core/trunk.ts'
 
 /** 首次把内容发给某个供应商前，用户须确认的说明。内容有实质变化时更换 version，会重新要求确认。 */
 export type Disclosure = {
@@ -55,25 +53,17 @@ export function failureOf(status: number): ProviderFailure {
   return 'provider_error'
 }
 
-/** reply 是成员回答，speak 是举手后的发言，两者输出正文。其余要求输出 JSON：判断要不要举手、给候选打分、总结。 */
+/**
+ * speak 输出要发到讨论里的正文，fold 输出整理后的笔记。
+ * 其余输出 JSON：judge 是成员自己的判断，decide 是会控给候选打分，record 是整理公共记录。
+ */
 export type Call =
-  | { kind: 'reply'; request: ModelRequest }
-  | { kind: 'speak'; request: SpeakRequest }
-  | { kind: 'check'; request: CheckRequest }
+  | { kind: 'judge' | 'speak' | 'fold' | 'record'; messages: readonly ChatMessage[] }
   | { kind: 'decide'; request: DecideRequest }
-  | { kind: 'reflect'; request: ReflectRequest }
 
-export function chatOf(call: Call): ChatMessage[] {
-  switch (call.kind) {
-    case 'reply': return toChat(call.request)
-    case 'speak': return toSpeech(call.request)
-    case 'check': return toCheck(call.request)
-    case 'decide': return toDecision(call.request)
-    case 'reflect': return toReflection(call.request)
-  }
-}
-
-export const isSpoken = (call: Call) => call.kind === 'reply' || call.kind === 'speak'
+export const chatOf = (call: Call): readonly ChatMessage[] => (call.kind === 'decide' ? toDecision(call.request) : call.messages)
+/** 成员自己的几种调用要用同样的设置，才能共用同一份前缀缓存，所以判断不用 JSON 模式，靠格式说明和解析兜底。 */
+export const isJson = (call: Call) => call.kind === 'decide' || call.kind === 'record'
 
 export interface Provider {
   /** onText 收到逐段生成的正文，只用于显示。最终内容以返回值为准。 */
@@ -92,25 +82,30 @@ export function routeByModel(routes: readonly { models: readonly ModelProfile[];
 }
 
 /**
- * 模拟模型。问题里写「[延迟 8]」可指定秒数，写「[失败]」会模拟供应商报错，
- * 便于手动制造乱序返回和失败。选人和总结经验按固定规则给出结果。
+ * 模拟模型。用户的话里写「[延迟 8]」可指定秒数，写「[失败]」会模拟供应商报错。
+ * 判断、打分和整理按固定规则给出结果，只用来试流程，看不出回答质量。
  */
 export function simulatedProvider(defaultDelayMs = 1200): Provider {
   return {
     async complete(model, call, signal, onText) {
-      const text = simulate(model, call)
-      const usage = { input: estimateTokens(chatOf(call).map((item) => item.content).join('\n')), output: estimateTokens(text) }
-      if (call.kind !== 'reply' && call.kind !== 'speak') return { text, usage }
+      const messages = chatOf(call)
+      const last = messages.at(-1)!.content
+      const text = simulate(model, call, last)
+      const input = estimateTokens(messages.map((item) => item.content).join('\n'))
+      // 除最后一条外都当作命中缓存，与真实供应商在主干上的表现一致。
+      const cached = messages.length > 2 ? input - estimateTokens(last) : 0
+      const usage = { input, cached, output: estimateTokens(text) }
+      if (call.kind !== 'speak') return { text, usage }
 
-      const question = 'question' in call.request ? call.request.question : ''
-      const seconds = /\[延迟\s*(\d{1,3})\]/.exec(question)?.[1]
+      const said = saidLast(last)
+      const seconds = /\[延迟\s*(\d{1,3})\]/.exec(said)?.[1]
       const total = seconds === undefined ? defaultDelayMs : Number(seconds) * 1000
       const steps = Math.min(20, Math.ceil(total / 60))
       for (let step = 0; step < steps; step++) {
         await wait(total / steps, signal)
         onText?.(text.slice(Math.floor(text.length * step / steps), Math.floor(text.length * (step + 1) / steps)))
       }
-      if (question.includes('[失败]')) throw new Error('simulated failure')
+      if (said.includes('[失败]')) throw new Error('simulated failure')
       return { text, usage }
     },
   }
@@ -121,33 +116,34 @@ const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, re
   signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')) }, { once: true })
 })
 
-function simulate(model: string, call: Call): string {
+/** 用户最后一次说的话，含缩进的后续行。 */
+const saidLast = (text: string) => [...text.matchAll(/^用户：(.*(?:\n  .*)*)/gm)].at(-1)?.[1]?.replaceAll('\n  ', '\n') ?? ''
+
+function simulate(model: string, call: Call, last: string): string {
   switch (call.kind) {
-    case 'reply': return simulateReply(model, call.request)
-    case 'speak': return `（模拟回复）${call.request.point}。这是我在「${call.request.from}」里知道的。`
-    case 'check': return JSON.stringify(simulateCheck(call.request))
     case 'decide': return JSON.stringify(simulateDecision(call.request))
-    case 'reflect': return JSON.stringify(simulateReflection(call.request))
+    case 'judge': {
+      const knows = call.messages.slice(1, -1).some((item) => item.content.includes('丢数据'))
+      const speak = knows && /所有|全部|全量/.test(saidLast(last))
+      return JSON.stringify({
+        thought: speak ? '等等，旧设备升级会丢数据，这事还没修' : knows ? '旧设备的事我记得，不过和这句无关' : '我没有要补充的', fact: speak ? '没有同步过云端的记录会直接丢掉，也就是会丢数据' : '', source: speak ? '旧设备迁移排查' : '',
+        breaks: speak ? '老用户升级会丢记录' : '', avoided: false, said: false, speak, weight: speak ? 9 : 0, point: speak ? '旧设备升级会丢数据，先不要给所有人推送' : '', hold: speak ? '' : '与我无关',
+      })
+    }
+    case 'record': {
+      const { 新的发言: lines } = JSON.parse(last) as { 新的发言: { 谁: string; 说: string }[] }
+      const decided = lines.findLast((item) => item.谁 === '用户' && /定了|就这么办/.test(item.说))
+      return JSON.stringify({ add: decided ? [decided.说.slice(0, 200)] : [], drop: [] })
+    }
+    case 'fold': return `（模拟笔记）整理了 ${(call.messages.length - 2) / 2} 段经历。${call.messages.some((item) => item.content.includes('丢数据')) ? '旧设备升级会丢数据。' : ''}`
+    case 'speak': {
+      if (saidLast(last).includes('[不说]')) return SILENT
+      const why = /〔发言〕(.*)$/s.exec(last)?.[1] ?? ''
+      const lines = [`（模拟回复）收到：「${saidLast(last)}」`, `主干上有 ${(call.messages.length - 2) / 2} 段经历。${why}`]
+      if (model === 'sim-detailed') lines.push(`这次读到的内容：\n${last}`)
+      return lines.join('\n')
+    }
   }
-}
-
-/** 在别处听说过会丢数据，而这边要给所有人用时，才举手。 */
-function simulateCheck({ base, visit }: CheckRequest) {
-  const raise = base.some((item) => item.content.includes('丢数据')) && /所有|全部|全量/.test(visit.question)
-  return { deciding: '发布范围', fact: raise ? '旧设备迁移会丢数据' : '', applies: raise, said: false, raise, weight: 9, point: raise ? '旧设备迁移会丢数据，先不要给所有人推送' : '' }
-}
-
-function simulateReply(model: string, request: ModelRequest): string {
-  const lines = [`（模拟回复）我是${request.agentName}，收到的问题是：「${request.question}」`]
-  lines.push(`本次读到公告 ${request.background.length} 字、本讨论此前的消息 ${request.history.length} 条、经验 ${request.experiences.length} 条。`)
-  if (request.replies.length > 0) lines.push(`前面 ${request.replies.map((item) => item.author).join('、')} 已经说过，我来补充。`)
-  if (model === 'sim-detailed') {
-    if (request.background) lines.push(`背景原文：${request.background}`)
-    if (request.instructions) lines.push(`我的工作说明：${request.instructions}`)
-    for (const item of request.experiences) lines.push(`带入的经验：${item}`)
-    for (const item of request.history) lines.push(`- ${item.author ?? '用户'}：${item.text.slice(0, 40)}`)
-  }
-  return lines.join('\n')
 }
 
 /** 请两位没说过话的成员依次发言，然后结束。 */
@@ -155,11 +151,4 @@ function simulateDecision(request: DecideRequest) {
   const spoken = new Set(request.replies.map((item) => item.author))
   const text = spoken.size === 0 ? '先回答这个问题' : '看看有没有要补充的'
   return { scores: Object.fromEntries(request.candidates.map((item) => [item.id, { score: spoken.has(item.name) || spoken.size >= 2 ? 0 : 3, text }])), question: '' }
-}
-
-/** 把用户最近一句带有「以后」「记住」等字样的话当作经验。 */
-function simulateReflection(request: ReflectRequest) {
-  const lesson = request.messages.findLast((item) => item.fresh && item.author === null && /以后|下次|记住|不要|应该/.test(item.text))
-  const decided = request.messages.findLast((item) => item.fresh && item.author === null && /定了|就这么办/.test(item.text))
-  return { notes: decided ? [{ kind: 'decision', text: decided.text.slice(0, 200), source: decided.id, replaces: null }] : [], learned: lesson ? [{ who: 'all', text: lesson.text.replace(/\[[^\]]*\]/g, '').trim().slice(0, 200), when: '', source: lesson.id, replaces: null }] : [] }
 }

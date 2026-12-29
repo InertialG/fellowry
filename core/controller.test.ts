@@ -4,8 +4,10 @@ import { accept, next, settle, type Turn } from './controller.ts'
 
 const base: Turn = { mode: 'answer', candidates: ['a', 'b'], replies: 0, decisions: 0, last: { kind: 'start' } }
 
-test('点名只请求该成员一次，全程不经过决策模型', () => {
+test('点名只请求该成员一次，全程不经过决策模型，但其他人举手仍能说', () => {
   assert.deepEqual(next({ ...base, target: 'b' }), { do: 'reply', agentId: 'b' })
+  assert.deepEqual(next({ ...base, target: 'b', replies: 1, last: { kind: 'reply' }, thinking: ['a'] }), { do: 'hold' })
+  assert.deepEqual(next({ ...base, target: 'b', replies: 1, last: { kind: 'reply' }, hands: ['a'] }), { do: 'reply', agentId: 'a' })
   assert.deepEqual(next({ ...base, target: 'b', replies: 1, last: { kind: 'reply' } }), { do: 'wait', reason: 'answered' })
 })
 
@@ -63,10 +65,9 @@ test('会控说可以结束时，举手的成员仍然能说；还有人没判�
   assert.deepEqual(next({ ...auto, last: { kind: 'reply' }, thinking: ['b'] }), { do: 'decide' })
 })
 
-test('会控选中的成员还在判断时先等 TA，否则会漏掉 TA 知道的事', () => {
+test('会控选中的成员不用等 TA 判断完，直接开口', () => {
   const last: Turn['last'] = { kind: 'decision', action: { action: 'agent', id: 'b', text: '' } }
-  assert.deepEqual(next({ ...auto, last, thinking: ['b'] }), { do: 'hold' })
-  assert.deepEqual(next({ ...auto, last, thinking: ['a'] }), { do: 'reply', agentId: 'b' })
+  assert.deepEqual(next({ ...auto, last, thinking: ['b'] }), { do: 'reply', agentId: 'b' })
 })
 
 test('举手也受发言次数限制', () => {
@@ -74,7 +75,7 @@ test('举手也受发言次数限制', () => {
 })
 
 test('决策次数用尽后不再请求决策', () => {
-  assert.deepEqual(next({ ...base, mode: 'auto', decisions: 4, last: { kind: 'reply' } }), { do: 'wait', reason: 'budget' })
+  assert.deepEqual(next({ ...base, mode: 'auto', decisions: 4, last: { kind: 'reply' } }), { do: 'wait', reason: 'stopped' })
 })
 
 test('拒绝不合格式的打分', () => {

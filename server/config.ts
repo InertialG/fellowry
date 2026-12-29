@@ -13,10 +13,8 @@ export type Config = {
   access: AccessConfig | null
   /** 为空时只能使用模拟模型。 */
   deepseek: { apiKey: string; baseUrl: string } | null
-  /** 为空时由成员所用的供应商给候选打分。 */
+  /** 为空时由成员所用的模型给候选打分。 */
   subqKey: string | null
-  /** 讨论安静多久后总结经验。 */
-  quietMs: number
 }
 
 const ACCESS_NAMES = 'FELLOWRY_ACCESS_TEAM_URL、FELLOWRY_ACCESS_AUD 和 FELLOWRY_ACCESS_EMAILS'
@@ -46,9 +44,6 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     throw new Error(`允许本机以外的访问时，必须设置 ${ACCESS_NAMES}`)
   }
 
-  const quietSeconds = Number(value('FELLOWRY_QUIET_SECONDS') ?? 90)
-  if (!(quietSeconds >= 0 && quietSeconds <= 86_400)) throw new Error('FELLOWRY_QUIET_SECONDS 需为 0 到 86400 的数')
-
   const database = value('FELLOWRY_DB') ?? fileURLToPath(new URL('../data/fellowry.db', import.meta.url))
   const key = (name: string) => {
     const text = value(name)?.trim() || undefined
@@ -58,7 +53,7 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
   }
   const apiKey = key('DEEPSEEK_API_KEY')
   const deepseek = apiKey === undefined ? null : { apiKey, baseUrl: deepseekUrl(value('DEEPSEEK_BASE_URL')) }
-  return { database, port, host, publicHostname, access, deepseek, subqKey: key('SUBQ_API_KEY') ?? null, quietMs: quietSeconds * 1000 }
+  return { database, port, host, publicHostname, access, deepseek, subqKey: key('SUBQ_API_KEY') ?? null }
 }
 
 /** 地址固定为官方接口，只允许测试时改到本机的假服务。 */

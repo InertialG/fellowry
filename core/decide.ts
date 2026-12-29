@@ -1,7 +1,9 @@
 import { LEVELS } from './controller.ts'
-import type { ChatMessage, Line, Speaker } from './request.ts'
+import type { ChatMessage, Line } from './trunk.ts'
 
-/** 请会控给每位候选打分。候选只用 m1、m2 这样的代号，不传内部 ID。会控看不到成员的经验和在别处的经历。 */
+export type Speaker = { name: string; intro: string }
+
+/** 请会控给每位候选打分。候选只用 m1、m2 这样的代号，不传内部 ID。会控看不到成员的主干。 */
 export type DecideRequest = {
   candidates: readonly (Speaker & { id: string })[]
   background: string

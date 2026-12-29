@@ -12,7 +12,7 @@ export const WORTH_ADDING = 0.6
 export const MUST_ASK = 0.7
 
 export type Turn = {
-  /** answer：用户已指定成员（单人或点名）。auto：由会控和举手决定。 */
+  /** answer：用户已指定成员（单人或点名），之后只听举手的，不再由会控请人。auto：由会控和举手决定。 */
   mode: 'answer' | 'auto'
   /** 已加入本讨论、可以发言的成员 ID。 */
   candidates: readonly string[]
@@ -47,27 +47,23 @@ export function next(turn: Turn): Step {
   const reply = (id: string | undefined): Step => {
     if (id === undefined || !turn.candidates.includes(id)) return { do: 'wait', reason: 'invalid_target' }
     if (turn.replies >= MAX_REPLIES) return { do: 'wait', reason: 'budget' }
-    // 先等 TA 想起自己知道什么，否则开口时会漏掉。
-    return turn.mode === 'auto' && thinking.includes(id) ? { do: 'hold' } : { do: 'reply', agentId: id }
+    return { do: 'reply', agentId: id }
   }
+  const hand = hands.find((id) => turn.candidates.includes(id))
+  /** 没有人被请时，仍要听完想说的人：会控看不到成员在别处知道的事。 */
+  const listen = (reason: 'answered' | 'asked_user' | 'stopped'): Step =>
+    hand !== undefined ? reply(hand) : thinking.length > 0 ? { do: 'hold' } : { do: 'wait', reason }
 
-  if (turn.mode === 'answer') {
-    return turn.last.kind === 'start' ? reply(turn.target) : { do: 'wait', reason: 'answered' }
-  }
-
+  if (turn.last.kind === 'start' && turn.mode === 'answer') return reply(turn.target)
   // 发言次数用尽就直接收尾，不再为“要不要结束”多花一次决策。
   if (turn.last.kind === 'reply' && turn.replies >= MAX_REPLIES) return { do: 'wait', reason: 'budget' }
-  const hand = hands.find((id) => turn.candidates.includes(id))
+  if (turn.mode === 'answer') return listen('answered')
   if (turn.last.kind === 'decision') {
     const { action } = turn.last
-    if (action.action === 'agent') return reply(action.id)
-    // 会控觉得可以停，但它看不到成员在别处知道的事，所以举手的人仍然可以说。
-    if (hand !== undefined) return reply(hand)
-    if (thinking.length > 0) return { do: 'hold' }
-    return { do: 'wait', reason: action.action === 'user' ? 'asked_user' : 'stopped' }
+    return action.action === 'agent' ? reply(action.id) : listen(action.action === 'user' ? 'asked_user' : 'stopped')
   }
   if (turn.last.kind === 'reply' && hand !== undefined) return reply(hand)
-  return turn.decisions >= MAX_DECISIONS ? { do: 'wait', reason: 'budget' } : { do: 'decide' }
+  return turn.decisions >= MAX_DECISIONS ? listen('stopped') : { do: 'decide' }
 }
 
 /** 会控的判断：每位候选现在开口有多大价值，以及要不要停下来问用户。 */

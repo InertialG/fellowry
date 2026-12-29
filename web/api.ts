@@ -1,12 +1,11 @@
 import type { ModelProfile } from '../server/provider.ts'
-import type { Agent, Provided, Store, Turn } from '../server/store.ts'
+import type { Agent, Fork, Post, Room, SegmentRow, Store } from '../server/store.ts'
 
-export type { Agent, Provided, Turn }
-export type Experience = ReturnType<Store['describeExperiences']>[number]
-export type ThreadItem = ReturnType<Store['listThreads']>[number]
-export type State = { models: ModelProfile[]; agents: Agent[]; threads: ThreadItem[]; experiences: Experience[] }
-export type ThreadDetail = ReturnType<Store['threadDetail']>
-export type AgentHistory = ReturnType<Store['agentHistory']>
+export type { Agent, Fork, Post, Room, SegmentRow }
+export type RoomItem = ReturnType<Store['rooms']>[number]
+export type State = { models: ModelProfile[]; agents: Agent[]; rooms: RoomItem[] }
+export type RoomDetail = ReturnType<Store['detail']>
+export type Tree = ReturnType<Store['tree']>
 export type Disclosure = NonNullable<ModelProfile['disclosure']>
 /** 执行一次用户操作，失败时提示原因。返回是否成功。 */
 export type Act = (work: () => Promise<unknown>) => Promise<boolean>
