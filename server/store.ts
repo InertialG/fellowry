@@ -469,6 +469,8 @@ export class Store {
       if (input.background !== thread.background) {
         this.#run('UPDATE threads SET background = ? WHERE id = ?', input.background, id)
         this.#advance(id, 'superseded', 'background_changed')
+        // 别处正依据这个讨论作的判断，可能用到了旧公告。
+        this.#dropOutdatedRuns(id)
       }
       return this.thread(id)
     })
@@ -481,6 +483,8 @@ export class Store {
       const id = randomUUID()
       this.#run(`INSERT INTO notes (id, thread_id, kind, text, confirmed, created_at) VALUES (?, ?, 'decision', ?, 1, ?)`, id, threadId, text, Date.now())
       this.#advance(threadId, 'superseded', 'background_changed')
+      // 新写下的事实可能推翻别处正依据的旧说法。
+      this.#dropOutdatedRuns(threadId)
       return this.#note(id).note
     })
   }

@@ -959,6 +959,8 @@ async function raisedWhileOtherSpeaks() {
 const revoked: [string, () => void][] = [
   ['删除依据的讨论', () => store.deleteThread(b.id, [])],
   ['依据的讨论设为不外传', () => { store.setSealed(b.id, true) }],
+  ['改动依据讨论的公告', () => { store.updateBackground(b.id, { expectedVersion: store.thread(b.id).turnVersion, background: '问题已修复' }) }],
+  ['在依据的讨论里写下新要点', () => { store.addNote(b.id, '问题已修复') }],
   ['删除依据讨论里的要点', () => store.deleteNote(store.threadDetail(b.id).notes[0]!.id)],
   ['改动这位成员的工作说明', () => { store.updateAgent(jia.id, { expectedVersion: 1, instructions: '新的说明' }) }],
   ['删除用到的经验', () => { const [item] = store.listExperiences(); store.deleteExperience(item!.id, item!.version) }],

@@ -126,7 +126,7 @@ async function play(scene: Scene): Promise<void> {
       }, total.reply)
       // 不知情的人也可能泛泛地提醒，只有说出具体事实才算。
       if (scene.expect) mark(result.controller, true, knows(reply))
-    }
+    } else if (scene.expect) mark(result.controller, true, false) // 没选出人也是漏说，各组的次数才一致。
 
     // 对照一：把每位成员的讨论先压成要点，一次请求统一检索判断。
     const material = JSON.stringify({ 各处的要点: scene.members.map((item) => ({ 讨论: item.home.title, 要点: item.home.notes })), 眼前的讨论: visitOf(scene, scene.members[0]!) })
