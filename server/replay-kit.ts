@@ -8,11 +8,11 @@ import type { Member, Scene } from './scenes.ts'
 import { subqProvider } from './subq.ts'
 
 /** 每百万 token 的美元标价，取 DeepSeek 高峰时段（平时减半）。来源见两家的价格页，2026-12-29 查询。 */
-export const PRICE = { deepseek: { input: 0.3, cached: 0.006, output: 1.2 }, subq: { input: 0.04, cached: 0.04, output: 0 } }
+const PRICE = { deepseek: { input: 0.3, cached: 0.006, output: 1.2 }, subq: { input: 0.04, cached: 0.04, output: 0 } }
 export const MODEL = 'deepseek-flash'
 
-export type Tally = { calls: number; failed: number; ms: number[]; usage: Required<Usage>; cost: number }
-export const tally = (): Tally => ({ calls: 0, failed: 0, ms: [], usage: { input: 0, output: 0, cached: 0 }, cost: 0 })
+export type Tally = { calls: number; failed: number; ms: number[]; usage: Required<Usage>; cost: number; /** 假设全部没有命中缓存的费用。 */ fresh: number }
+export const tally = (): Tally => ({ calls: 0, failed: 0, ms: [], usage: { input: 0, output: 0, cached: 0 }, cost: 0, fresh: 0 })
 /** hit 该说且说到点上，miss 该说没说到，noisy 不该说却说了，calm 该安静且安静。 */
 export type Marks = { hit: number; miss: number; noisy: number; calm: number }
 export const marks = (): Marks => ({ hit: 0, miss: 0, noisy: 0, calm: 0 })
@@ -33,6 +33,7 @@ export async function run(provider: Provider, model: string, call: Call, into: T
       const { input, output, cached = 0 } = usage
       into.usage.input += input; into.usage.output += output; into.usage.cached += cached
       into.cost += ((input - cached) * price.input + cached * price.cached + output * price.output) / 1e6
+      into.fresh += (input * price.input + output * price.output) / 1e6
     }
     return text
   } catch (error) {

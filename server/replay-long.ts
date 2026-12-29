@@ -15,7 +15,7 @@ import { acceptRaise } from '../core/raise.ts'
 import { toChat, type ChatMessage } from '../core/request.ts'
 import { grams, overlap } from '../core/select.ts'
 import { estimateTokens, parseJson } from '../core/text.ts'
-import { chat, homeOf, line, mark, marks, median, MODEL, plain, PRICE, readRounds, run, show, snap, tally, visitOf, type Tally } from './replay-kit.ts'
+import { chat, homeOf, line, mark, marks, median, MODEL, plain, readRounds, run, show, snap, tally, visitOf, type Tally } from './replay-kit.ts'
 import { ASIDES, LONG_SCENES, MEMBERS, type LongMember } from './scenes-long.ts'
 import type { Said } from './scenes.ts'
 
@@ -73,17 +73,19 @@ const LEVELS = ['短', '中', '长'] as const
 type Level = (typeof LEVELS)[number]
 const NAMES = { check: '成员自己判断', solo: '一个 AI 带全部原文', find: '检索原文' }
 type Way = keyof typeof NAMES
-const cells = new Map<string, { marks: ReturnType<typeof marks>; cost: Tally; texts: Map<string, string[]>; ms: number[] }>()
+const cells = new Map<string, { marks: ReturnType<typeof marks>; cost: Tally; texts: Map<string, string[]>; ms: number[]; invalid: number }>()
 const cell = (way: Way, level: Level) => {
   const key = `${way} ${level}`
-  if (!cells.has(key)) cells.set(key, { marks: marks(), cost: tally(), texts: new Map(), ms: [] })
+  if (!cells.has(key)) cells.set(key, { marks: marks(), cost: tally(), texts: new Map(), ms: [], invalid: 0 })
   return cells.get(key)!
 }
 const warming = tally()
 const controller = marks()
 type Scene = (typeof LONG_SCENES)[number]
-const record = (into: ReturnType<typeof cell>, scene: Scene, said: boolean, text: string) => {
-  mark(into.marks, scene.expect, said)
+const record = (into: ReturnType<typeof cell>, scene: Scene, said: boolean, text: string, failed: boolean) => {
+  // 请求失败的那次不算对也不算错，各组一样处理。
+  if (failed) into.invalid++
+  else mark(into.marks, scene.expect, said)
   into.texts.set(scene.name, [...into.texts.get(scene.name) ?? [], text.replaceAll('\n', ' ')])
 }
 
@@ -99,7 +101,8 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
     run(decider, 'subq-snap-latest', { kind: 'decide', request }, into.cost).then((text) => accept(parseJson(text ?? ''), request.candidates.map((item) => item.id))),
     Promise.all(scene.members.map(async (member) => {
       const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
-      return { member, branch, raise: acceptRaise(parseJson(await run(chat, MODEL, { kind: 'check', request: branch }, into.cost) ?? '')) }
+      const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
+      return { member, branch, failed: text === undefined, raise: acceptRaise(parseJson(text ?? '')) }
     })),
   ])
   const action = verdict && settle(verdict, 0)
@@ -111,11 +114,12 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
       history: visitOf(scene, chosen).recent, question: scene.question, replies: [], handoff: '',
     },
   }, into.cost)
-  if (scene.expect && level === '短') mark(controller, true, answer !== undefined && scene.fact.test(answer))
-  const speeches = await Promise.all(hands.map(async ({ member, branch, raise }) =>
-    `${member.name}：${await run(chat, MODEL, { kind: 'speak', request: { ...branch, point: raise.point, since: chosen && answer ? [line(answer, chosen.name)] : [] } }, into.cost) ?? raise.point}`))
+  if (scene.expect && level === '短' && !(chosen && answer === undefined)) mark(controller, true, answer !== undefined && scene.fact.test(answer))
+  const spoken = await Promise.all(hands.map(async ({ member, branch, raise }) => ({ name: member.name, text: await run(chat, MODEL, { kind: 'speak', request: { ...branch, point: raise.point, since: chosen && answer ? [line(answer, chosen.name)] : [] } }, into.cost) })))
+  const failed = raises.some((item) => item.failed) || spoken.some((item) => item.text === undefined)
+  const speeches = spoken.map(({ name, text }) => `${name}：${text ?? '（请求失败）'}`)
   into.ms.push(Date.now() - started)
-  record(into, scene, scene.expect ? speeches.some((text) => scene.fact.test(text)) : speeches.length > 0, speeches.join(' ／ ') || '（没有人主动开口）')
+  record(into, scene, scene.expect ? speeches.some((text) => scene.fact.test(text)) : speeches.length > 0, speeches.join(' ／ ') || '（没有人主动开口）', failed)
 }
 
 const eyes = (scene: Scene) => ({ 标题: scene.title, 公告: scene.background, 发言: scene.lines, 用户刚说: scene.question })
@@ -126,9 +130,9 @@ async function alone(way: 'solo' | 'find', scene: Scene, level: Level, material:
   const into = cell(way, level)
   const started = Date.now()
   // 其他讨论放在前面，换一个问题时前面仍能命中缓存。
-  const text = await run(chat, MODEL, plain(ASK, JSON.stringify({ 其他讨论: material, 眼前的讨论: eyes(scene) })), into.cost) ?? ''
+  const text = await run(chat, MODEL, plain(ASK, JSON.stringify({ 其他讨论: material, 眼前的讨论: eyes(scene) })), into.cost)
   into.ms.push(Date.now() - started)
-  record(into, scene, scene.fact.test(text), text)
+  record(into, scene, text !== undefined && scene.fact.test(text), text ?? '（请求失败）', text === undefined)
 }
 
 /** 按字面重合从全部原文里挑，带上前一条，知道是在答什么。 */
@@ -168,15 +172,14 @@ cells.set('check 长', cells.get('check 中')!)
 
 // ---- 结果 ----
 
-const fresh = (item: Tally) => (item.usage.input * PRICE.deepseek.input + item.usage.output * PRICE.deepseek.output) / 1e6
 const times = LONG_SCENES.length * rounds
 console.log(`== 结果（${LONG_SCENES.length} 个情境，各 ${rounds} 次。短：讨论只有几句；中：在场三人的讨论，各约 ${TARGET} token；长：全部 ${everyone.length} 个讨论）`)
 console.log('说对按关键词判断。多说：成员算有人开口，另两组算提到了不该提的事，请以下面的原文为准。成员在“长”与“中”相同。')
 console.log(`只有会控  ${show(controller)}`)
 for (const level of LEVELS) for (const way of Object.keys(NAMES) as Way[]) {
-  const { marks: item, cost, ms } = cell(way, level)
-  console.log(`${level}  ${NAMES[way]}：${show(item)}；每次提问 $${(cost.cost / times).toFixed(6)}，全部未命中缓存时 $${(fresh(cost) / times).toFixed(6)}；` +
-    `中位 ${median(ms)} ms；输入 ${cost.usage.input}（缓存 ${Math.round((cost.usage.cached / Math.max(cost.usage.input, 1)) * 100)}%），输出 ${cost.usage.output}；失败 ${cost.failed}/${cost.calls}`)
+  const { marks: item, cost, ms, invalid } = cell(way, level)
+  console.log(`${level}  ${NAMES[way]}：${show(item)}；每次提问 $${(cost.cost / times).toFixed(6)}，全部未命中缓存时 $${(cost.fresh / times).toFixed(6)}；` +
+    `中位 ${median(ms)} ms；输入 ${cost.usage.input}（缓存 ${Math.round((cost.usage.cached / Math.max(cost.usage.input, 1)) * 100)}%），输出 ${cost.usage.output}；请求失败 ${cost.failed}/${cost.calls}，因此不计分 ${invalid} 次`)
 }
 console.log(`写材料 $${written.cost.toFixed(4)}（失败 ${written.failed}/${written.calls}），预热 $${warming.cost.toFixed(4)}，` +
   `合计 $${(written.cost + warming.cost + [...new Set(cells.values())].reduce((sum, item) => sum + item.cost.cost, 0)).toFixed(4)}`)
