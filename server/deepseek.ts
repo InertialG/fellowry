@@ -1,14 +1,15 @@
-import { toChat } from '../core/request.ts'
-import { ProviderError, type Disclosure, type ModelProfile, type Provider, type ProviderFailure, type Usage } from './provider.ts'
+import { ProviderError, chatOf, type Call, type Disclosure, type ModelProfile, type Provider, type ProviderFailure, type Usage } from './provider.ts'
 
 export const DEEPSEEK_URL = 'https://api.deepseek.com'
-/** 单次回答的长度上限。非思考模式下全部用于正文。 */
-const MAX_OUTPUT_TOKENS = 4096
+/** 单次输出的长度上限。非思考模式下全部用于正文。 */
+const MAX_OUTPUT_TOKENS: Record<Call['kind'], number> = { reply: 4096, decide: 256, reflect: 1024 }
 const CUT_OFF = '\n\n（回答达到长度上限，在此中断。需要的话可以让我接着写。）'
 
 const DISCLOSURE: Disclosure = {
-  version: '2026-02-10',
-  text: '内容将发送给 DeepSeek（深度求索）。其隐私政策写明：数据存放在中国境内，按提供服务所需的时间保留，没有给出固定期限；' +
+  version: '2026-12-29',
+  scope: '每次提问会发送问题、固定背景、本讨论此前的消息，成员的名字、简介和工作说明，以及带入的经验。' +
+    '有多位成员时，会另外发送一次讨论内容，用来决定谁接着说。讨论停下来后，会再发送一次讨论内容和已有经验，用来总结新的经验。',
+  text: '其隐私政策写明：数据存放在中国境内，按提供服务所需的时间保留，没有给出固定期限；' +
     '数据可能用于改进模型，可以向其申请退出。开放平台条款没有单独说明接口内容的保留期限。请只发送非敏感内容，已发送的内容无法从这里撤回。',
   links: [
     { label: '隐私政策', url: 'https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html' },
@@ -24,27 +25,29 @@ export const DEEPSEEK_MODELS: readonly ModelProfile[] = [
 /** 接口说明见 https://api-docs.deepseek.com/api/create-chat-completion/ 。不重试，密钥只出现在请求头里。 */
 export function deepseekProvider(apiKey: string, baseUrl = DEEPSEEK_URL): Provider {
   return {
-    async complete(model, request, signal) {
-      let status: number
-      let body: string
+    async complete(model, call, signal, onText) {
+      let response: Response
       try {
-        const response = await fetch(`${baseUrl}/chat/completions`, {
+        response = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
           // 不跟随跳转，避免把内容带到别的地址。
           redirect: 'error',
           signal,
           headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
           body: JSON.stringify({
-            model, messages: toChat(request), stream: false, max_tokens: MAX_OUTPUT_TOKENS, thinking: { type: 'disabled' },
+            model, messages: chatOf(call), stream: true, stream_options: { include_usage: true },
+            max_tokens: MAX_OUTPUT_TOKENS[call.kind], thinking: { type: 'disabled' },
+            ...(call.kind === 'reply' ? {} : { response_format: { type: 'json_object' } }),
           }),
         })
-        status = response.status
-        body = await response.text()
       } catch {
         throw new ProviderError('provider_unreachable')
       }
-      if (status !== 200) throw new ProviderError(failureOf(status))
-      return parse(body)
+      if (response.status !== 200) {
+        await response.body?.cancel().catch(() => {})
+        throw new ProviderError(failureOf(response.status))
+      }
+      return read(response, onText)
     },
   }
 }
@@ -56,23 +59,49 @@ function failureOf(status: number): ProviderFailure {
   return 'provider_error'
 }
 
-/** 等待期间 DeepSeek 会先发空行，JSON.parse 会忽略它们。 */
-function parse(body: string) {
-  let value: any
-  try {
-    value = JSON.parse(body)
-  } catch {
-    throw new ProviderError('provider_error')
+/** 逐段读取回答。没有等到结束原因就断开的，视为失败，不把半截内容当成完整回答。 */
+async function read(response: Response, onText?: (delta: string) => void) {
+  let text = ''
+  let reason: unknown = null
+  let usage: Usage | null = null
+  for await (const data of events(response)) {
+    if (data === '[DONE]') break
+    let chunk: any
+    try {
+      chunk = JSON.parse(data)
+    } catch {
+      throw new ProviderError('provider_error', usage)
+    }
+    usage = usageOf(chunk?.usage) ?? usage
+    const choice = chunk?.choices?.[0]
+    const delta: unknown = choice?.delta?.content
+    if (typeof delta === 'string' && delta !== '') {
+      text += delta
+      onText?.(delta)
+    }
+    reason = choice?.finish_reason ?? reason
   }
-  const usage = usageOf(value?.usage)
-  const choice = value?.choices?.[0]
-  const reason = choice?.finish_reason
   if (reason === 'content_filter') throw new ProviderError('content_filtered', usage)
   if (reason === 'insufficient_system_resource' || reason === 'aborted') throw new ProviderError('provider_busy', usage)
+  if (reason === null && text !== '') throw new ProviderError('provider_unreachable', usage)
   if (reason !== 'stop' && reason !== 'length') throw new ProviderError('provider_error', usage)
-  const text: unknown = choice.message?.content ?? ''
-  if (typeof text !== 'string') throw new ProviderError('provider_error', usage)
   return { text: reason === 'length' && text.trim() !== '' ? text + CUT_OFF : text, usage }
+}
+
+/** 取出服务端推送里每行 data 的内容。注释和空行用来保持连接，直接忽略。 */
+async function* events(response: Response): AsyncGenerator<string> {
+  const decoder = new TextDecoder()
+  let rest = ''
+  try {
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      const lines = (rest + decoder.decode(chunk, { stream: true })).split('\n')
+      rest = lines.pop()!
+      for (const line of lines) if (line.startsWith('data:')) yield line.slice(5).trim()
+    }
+  } catch {
+    throw new ProviderError('provider_unreachable')
+  }
+  if (rest.startsWith('data:')) yield rest.slice(5).trim()
 }
 
 /** 用量缺失或不合格时记为未知，不影响回答。 */

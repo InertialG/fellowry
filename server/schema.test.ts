@@ -24,9 +24,34 @@ test('阶段一的数据库升级后内容还在，并可使用经验', (t) => {
   t.after(() => db.close())
   const store = new Store(db)
   const detail = store.threadDetail('t')
-  assert.deepEqual([detail.background, detail.messages[0]!.text, detail.latestTurn!.provided], ['旧背景', '旧问题', []])
+  assert.deepEqual([detail.background, detail.messages[0]!.text, detail.latestTurn!.status], ['旧背景', '旧问题', 'failed'])
   store.createExperience({ text: '经验', ownerId: 'a', sourceMessageId: 'm' })
-  assert.equal(store.preview('t', { agentId: 'a', text: '问' }).experiences.length, 1)
+  store.createTurn('t', { operationId: 'new', excluded: [], text: '新问题' })
+  const claimed = store.claim(store.queuedRuns()[0]!)!
+  assert.deepEqual(claimed.call.kind === 'reply' && claimed.call.request.experiences, ['经验'])
+})
+
+test('阶段二的数据库升级后，旧回答带入过的经验仍能看到', (t) => {
+  const path = tempDb(t)
+  const old = new DatabaseSync(path)
+  old.exec(`${MIGRATIONS.slice(0, 3).join('')} PRAGMA user_version = 3;
+    INSERT INTO agents (id, name, intro, instructions, model_id, created_at) VALUES ('a', '甲', '', '', 'sim-brief', 1);
+    INSERT INTO threads (id, title, background, created_at) VALUES ('t', '讨论', '', 1);
+    INSERT INTO memberships VALUES ('t', 'a', 1);
+    INSERT INTO messages (id, thread_id, seq, text, created_at) VALUES ('m', 't', 1, '问题', 1);
+    INSERT INTO experiences (id, text, condition, created_at) VALUES ('e', '做法', '', 1);
+    INSERT INTO turns (id, thread_id, operation_id, version, target_id, target_config_version, question_id, history_ids, experiences, status, created_at)
+      VALUES ('u', 't', 'op', 1, 'a', 1, 'm', '[]', '[{"id":"e","version":1,"shared":true}]', 'done', 1);
+    INSERT INTO runs (id, turn_id, step, agent_id, config_version, provider, model, status) VALUES ('r', 'u', 1, 'a', 1, 'p', 'm', 'done');
+    INSERT INTO messages (id, thread_id, seq, agent_id, run_id, text, created_at) VALUES ('n', 't', 2, 'a', 'r', '回答', 2);`)
+  old.close()
+  const db = openDatabase(path)
+  t.after(() => db.close())
+  const store = new Store(db)
+  assert.deepEqual(store.threadDetail('t').messages[1]!.provided, [{ id: 'e', shared: true, state: 'same', text: '做法' }])
+  assert.equal(store.describeExperiences()[0]!.uses, 1)
+  // 旧讨论不会在升级后自己开始总结。
+  assert.equal(store.nextReflectionAt(), null)
 })
 
 test('删除后，正文不再留在数据库文件里', (t) => {

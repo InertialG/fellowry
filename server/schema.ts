@@ -111,6 +111,41 @@ CREATE TABLE provider_consents (
   at INTEGER NOT NULL,
   PRIMARY KEY (provider, disclosure)
 ) STRICT;
+`, `
+-- 多人接话：一轮可以有多位成员发言，经验按每次发言各自记录。
+-- turns.target_id 在自动模式下是当前这一步的成员。
+ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat', 'host', 'partial'));
+ALTER TABLE turns ADD COLUMN mode TEXT NOT NULL DEFAULT 'answer' CHECK (mode IN ('answer', 'auto'));
+ALTER TABLE turns ADD COLUMN decisions INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turns ADD COLUMN excluded TEXT NOT NULL DEFAULT '[]';     -- 用户本次取消带入的经验 ID
+ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'reply' CHECK (kind IN ('reply', 'decide'));
+ALTER TABLE runs ADD COLUMN note TEXT NOT NULL DEFAULT '';            -- 请这位成员接话的说明
+ALTER TABLE runs ADD COLUMN experiences TEXT NOT NULL DEFAULT '[]';   -- JSON 数组，只存 id、版本和范围，不存正文
+UPDATE runs SET experiences = (SELECT experiences FROM turns WHERE turns.id = runs.turn_id);
+ALTER TABLE turns DROP COLUMN experiences;
+ALTER TABLE turns DROP COLUMN history_ids;
+
+-- 讨论告一段落后的总结。经验由此自动形成。
+ALTER TABLE threads ADD COLUMN reflect_at INTEGER;                    -- 到这个时间仍没有新消息就总结，空表示不需要
+CREATE TABLE reflections (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),                       -- 用谁的模型
+  model TEXT NOT NULL,
+  manual INTEGER NOT NULL,
+  after_seq INTEGER NOT NULL,                                         -- 新内容的范围：after_seq 之后，到 upto_seq 为止
+  upto_seq INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+  error TEXT,
+  learned INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX one_running_reflection ON reflections(thread_id) WHERE status = 'running';
+ALTER TABLE experiences ADD COLUMN origin TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('user', 'auto'));
+ALTER TABLE experiences ADD COLUMN reflection_id TEXT REFERENCES reflections(id) ON DELETE SET NULL;
+ALTER TABLE experiences ADD COLUMN replaced_by TEXT REFERENCES experiences(id) ON DELETE SET NULL;  -- 被哪条新经验取代，撤回新的就恢复
 `]
 
 /**

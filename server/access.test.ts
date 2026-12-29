@@ -8,6 +8,7 @@ import { Access, KeysUnavailable } from './access.ts'
 import { readConfig } from './config.ts'
 import { Engine } from './engine.ts'
 import { createApp } from './http.ts'
+import { Live } from './live.ts'
 import { simulatedProvider } from './provider.ts'
 import { openDatabase } from './schema.ts'
 import { Store } from './store.ts'
@@ -99,7 +100,7 @@ test('启用身份核对后，除健康检查外都要凭据，伪造 Host 也�
   const { state, access } = setup()
   const db = openDatabase(':memory:')
   const store = new Store(db)
-  const app = createApp(store, new Engine(store, simulatedProvider()), '/nonexistent', { publicHostname: 'app.example', access })
+  const app = createApp(store, new Engine(store, simulatedProvider()), new Live(), '/nonexistent', { publicHostname: 'app.example', access })
   app.listen(0, '127.0.0.1')
   await once(app, 'listening')
   t.after(() => { app.close(); db.close() })
@@ -115,6 +116,7 @@ test('启用身份核对后，除健康检查外都要凭据，伪造 Host 也�
   assert.equal(await get('/healthz', '10.0.0.9:4310'), 200)
   for (const host of ['app.example', 'localhost', '127.0.0.1:4310']) {
     assert.equal(await get('/api/state', host), 401)
+    assert.equal(await get('/api/events', host), 401)
     assert.equal(await get('/', host), 401)
   }
   assert.equal(await get('/api/state', 'app.example', token()), 200)
