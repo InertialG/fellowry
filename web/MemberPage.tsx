@@ -6,8 +6,9 @@ export function MemberPage({ agent, state, act }: {
 }) {
   // 编辑从打开时的版本开始，保存时由服务端发现冲突。
   const [draft, setDraft] = useState(agent)
-  const [saved, setSaved] = useState(false)
-  const set = (change: Partial<Agent>) => { setDraft({ ...draft, ...change }); setSaved(false) }
+  /** 最近一次保存得到的内容。只有草稿仍是它时才算已保存。 */
+  const [saved, setSaved] = useState<Agent | null>(null)
+  const set = (change: Partial<Agent>) => setDraft({ ...draft, ...change })
   const threads = state.threads.filter((thread) => thread.memberIds.includes(agent.id))
 
   const save = (event: FormEvent) => {
@@ -17,7 +18,7 @@ export function MemberPage({ agent, state, act }: {
       const result = await api<Agent>('PATCH', `/agents/${agent.id}`, { name, intro, instructions, modelId, expectedVersion: version })
       // 保存期间又有编辑时保留编辑内容，只更新版本。
       setDraft((current) => (current === draft ? result : { ...current, version: result.version }))
-      setSaved(true)
+      setSaved(result)
     })
   }
 
@@ -36,7 +37,7 @@ export function MemberPage({ agent, state, act }: {
           </select>
         </label>
         <p className="hint">修改工作说明或模型后，这位成员正在生成的回答会作废。改名和改简介不影响。</p>
-        <div className="row"><button>保存</button>{saved && <span className="hint">已保存</span>}</div>
+        <div className="row"><button>保存</button>{saved === draft && <span className="hint">已保存</span>}</div>
       </form>
       {draft.version !== agent.version && (
         <p className="error">资料已在别处改动。<button onClick={() => setDraft(agent)}>载入最新内容</button></p>

@@ -29,16 +29,19 @@ async function openThread(title: string) {
   await page.locator('nav a', { hasText: title }).click()
   await page.getByRole('heading', { name: title }).waitFor()
 }
-/** 扣住下一次发送的响应，返回放行方法。 */
-async function holdNextSend() {
+/** 扣住下一次写请求的响应，返回放行方法。 */
+async function holdNext(url: string, method = 'POST') {
   const gate = Promise.withResolvers<void>()
   const reached = Promise.withResolvers<void>()
-  await page.route('**/turns', async (route) => {
+  let held = false
+  await page.route(url, async (route) => {
+    if (held || route.request().method() !== method) return route.fallback()
+    held = true
     const response = await route.fetch()
     reached.resolve()
     await gate.promise
     await route.fulfill({ response })
-  }, { times: 1 })
+  })
   return { reached: reached.promise, release: gate.resolve }
 }
 
@@ -48,7 +51,7 @@ test('等待发送结果时写的新草稿不会被清掉，切换讨论后再�
   await page.getByRole('button', { name: /邀请新成员/ }).click()
   await member('成员 1').waitFor()
 
-  let held = await holdNextSend()
+  let held = await holdNext('**/turns')
   await question().fill('[延迟 0] 问题一')
   await sendButton().click()
   await held.reached
@@ -57,7 +60,7 @@ test('等待发送结果时写的新草稿不会被清掉，切换讨论后再�
   await page.getByText('（模拟回复）').waitFor()
   assert.equal(await question().inputValue(), '草稿二')
 
-  held = await holdNextSend()
+  held = await holdNext('**/turns')
   await sendButton().click()
   await held.reached
   await openThread('讨论B')
@@ -103,4 +106,32 @@ test('重发前展示原问题的接收人和历史范围，确认后才发送�
   assert.equal(sent.length, 1)
   assert.equal(await page.locator('.messages .message').count(), 1)
   assert.equal(await question().inputValue(), '另一个草稿')
+})
+
+test('保存成员资料期间的新编辑保持未保存状态，再次保存后刷新能读到', async () => {
+  await newThread('讨论')
+  await page.getByRole('button', { name: /邀请新成员/ }).click()
+  await page.locator('nav a', { hasText: '成员 1' }).click()
+  const intro = page.getByLabel('简介')
+  const save = page.getByRole('button', { name: '保存' })
+  const saved = page.getByText('已保存')
+
+  const held = await holdNext('**/api/agents/*', 'PATCH')
+  await intro.fill('简介A')
+  await save.click()
+  await held.reached
+  await intro.fill('简介B')
+  // 保存成功后页面会立刻刷新一次状态，以此判断响应已处理完。
+  const settled = page.waitForResponse('**/api/agents/*').then(() => page.waitForResponse('**/api/state'))
+  held.release()
+  await settled
+  assert.equal(await intro.inputValue(), '简介B')
+  await page.waitForTimeout(200)
+  assert.equal(await saved.count(), 0)
+
+  await save.click()
+  await saved.waitFor()
+  await page.reload()
+  await intro.waitFor()
+  assert.equal(await intro.inputValue(), '简介B')
 })
