@@ -43,6 +43,8 @@ export function next(turn: Turn): Step {
     return turn.last.kind === 'start' ? reply(turn.target) : { do: 'wait', reason: 'answered' }
   }
 
+  // 发言次数用尽就直接收尾，不再为“要不要结束”多花一次决策。
+  if (turn.last.kind === 'reply' && turn.replies >= MAX_REPLIES) return { do: 'wait', reason: 'budget' }
   if (turn.last.kind === 'decision') {
     const { action } = turn.last
     if (action.action === 'agent') return reply(action.id)

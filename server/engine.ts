@@ -1,60 +1,98 @@
-import { ProviderError, type ModelResult, type Provider } from './provider.ts'
+import type { Live } from './live.ts'
+import { ProviderError, type Call, type ModelResult, type Provider, type ProviderFailure, type Usage } from './provider.ts'
 import type { Store } from './store.ts'
 
-/** 把数据库里登记的步骤交给供应商执行。状态判断全部由 Store 的事务完成。 */
+const DEFAULT_TIMEOUTS: Record<Call['kind'], number> = { reply: 180_000, decide: 20_000, reflect: 60_000 }
+/** setTimeout 的上限约 24 天，这里取短一些，到时再算。 */
+const MAX_WAIT_MS = 60 * 60_000
+
+type Failure = { error: 'timeout' | 'empty_reply' | ProviderFailure; usage: Usage | null }
+
+/** 把数据库里登记的步骤和总结交给供应商执行。状态判断全部由 Store 的事务完成。 */
 export class Engine {
   readonly #store: Store
   readonly #provider: Provider
-  readonly #timeoutMs: number
-  readonly #inFlight = new Map<string, AbortController>()
+  readonly #live: Live | null
+  readonly #timeouts: Record<Call['kind'], number>
+  readonly #inFlight = new Map<string, { controller: AbortController; wanted: () => boolean }>()
+  #timer: NodeJS.Timeout | undefined
 
-  constructor(store: Store, provider: Provider, timeoutMs = 90_000) {
+  constructor(store: Store, provider: Provider, live: Live | null = null, timeouts: Partial<Record<Call['kind'], number>> = {}) {
     this.#store = store
     this.#provider = provider
-    this.#timeoutMs = timeoutMs
+    this.#live = live
+    this.#timeouts = { ...DEFAULT_TIMEOUTS, ...timeouts }
   }
 
-  /** 每次改动后调用：取消已失效的请求，启动新登记的步骤。 */
+  /** 每次改动后调用：取消已失效的请求，启动新登记的步骤，并安排下一次总结。 */
   sync(): void {
-    for (const [runId, controller] of this.#inFlight) {
-      if (!this.#store.isRunning(runId)) controller.abort()
+    for (const { controller, wanted } of this.#inFlight.values()) {
+      if (!wanted()) controller.abort()
     }
-    for (const runId of this.#store.queuedRuns()) {
-      this.#execute(runId).catch((error: unknown) => {
-        // 日志只记运行 ID 和错误类型，不带正文。
-        console.error(`run ${runId} 执行异常：${error instanceof Error ? error.name : 'unknown'}`)
-      })
+    for (const id of this.#store.queuedRuns()) this.#start(id, () => this.#reply(id))
+    for (const id of this.#store.dueReflections()) this.#start(id, () => this.#reflect(id))
+    clearTimeout(this.#timer)
+    const next = this.#store.nextReflectionAt()
+    if (next !== null) {
+      this.#timer = setTimeout(() => this.sync(), Math.min(Math.max(next - Date.now(), 0) + 1, MAX_WAIT_MS))
+      this.#timer.unref()
     }
+    this.#live?.changed()
   }
 
-  async #execute(runId: string): Promise<void> {
+  /** 停止安排新的总结。 */
+  close(): void {
+    clearTimeout(this.#timer)
+  }
+
+  #start(id: string, work: () => Promise<void>): void {
+    work().catch((error: unknown) => {
+      // 日志只记 ID 和错误类型，不带正文。
+      console.error(`${id} 执行异常：${error instanceof Error ? error.name : 'unknown'}`)
+    })
+  }
+
+  async #reply(runId: string): Promise<void> {
     const claimed = this.#store.claim(runId)
     if (!claimed) return
+    const onText = claimed.call.kind === 'reply'
+      ? (delta: string) => { if (this.#store.draft(runId, delta)) this.#live?.text(runId, delta) }
+      : undefined
+    const result = await this.#call(runId, claimed.model, claimed.call, () => this.#store.isRunning(runId), onText)
+    if ('error' in result) this.#store.fail(runId, result.error, result.usage)
+    else this.#store.publish(runId, result)
+    this.sync()
+  }
+
+  async #reflect(threadId: string): Promise<void> {
+    const begun = this.#store.beginReflection(threadId)
+    if (!begun) return
+    this.#live?.changed()
+    const result = await this.#call(begun.id, begun.model, begun.call, () => this.#store.isReflecting(begun.id))
+    this.#store.finishReflection(begun.id, result)
+    this.sync()
+  }
+
+  async #call(
+    id: string, model: string, call: Call, wanted: () => boolean, onText?: (delta: string) => void,
+  ): Promise<ModelResult | Failure> {
     const controller = new AbortController()
-    this.#inFlight.set(runId, controller)
+    this.#inFlight.set(id, { controller, wanted })
     let timer: NodeJS.Timeout | undefined
     try {
-      const timeout = new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), this.#timeoutMs)
+      const timeout = new Promise<Failure>((resolve) => {
+        timer = setTimeout(() => resolve({ error: 'timeout', usage: null }), this.#timeouts[call.kind])
         timer.unref()
       })
-      let result: ModelResult | 'timeout'
-      try {
-        // 取消只是尽力而为：供应商即使忽略信号、照常返回，也会在 publish 中被拒绝。
-        result = await Promise.race([this.#provider.complete(claimed.model, claimed.request, controller.signal), timeout])
-      } catch (error) {
-        if (error instanceof ProviderError) this.#store.fail(runId, error.failure, error.usage)
-        else this.#store.fail(runId, 'provider_error')
-        return
-      }
-      if (result === 'timeout') this.#store.fail(runId, 'timeout')
-      else if (result.text.trim() === '') this.#store.fail(runId, 'empty_reply', result.usage)
-      else this.#store.publish(runId, result)
+      // 取消只是尽力而为：供应商即使忽略信号、照常返回，也会在写入时被拒绝。
+      const result = await Promise.race([this.#provider.complete(model, call, controller.signal, onText), timeout])
+      return !('error' in result) && result.text.trim() === '' ? { error: 'empty_reply', usage: result.usage } : result
+    } catch (error) {
+      return error instanceof ProviderError ? { error: error.failure, usage: error.usage } : { error: 'provider_error', usage: null }
     } finally {
       clearTimeout(timer)
       controller.abort()
-      this.#inFlight.delete(runId)
+      this.#inFlight.delete(id)
     }
-    this.sync()
   }
 }

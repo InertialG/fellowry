@@ -44,12 +44,9 @@ test('自动模式：首轮可以直接结束', () => {
   assert.deepEqual(replay([{ action: 'stop', text: '问题已答完' }]), ['stopped'])
 })
 
-test('自动模式：一直选人时，第三条回复后不能再选', () => {
-  assert.deepEqual(replay([pick('a')]), ['a', 'a', 'a', 'reply_budget'])
-})
-
-test('自动模式：第三条回复后仍可提问或结束', () => {
-  assert.deepEqual(replay([pick('a'), pick('b'), pick('a'), { action: 'stop', text: '完成' }]), ['a', 'b', 'a', 'stopped'])
+test('自动模式：第三条回复后直接收尾，不再请求决策', () => {
+  assert.deepEqual(replay([pick('a')]), ['a', 'a', 'a', 'budget'])
+  assert.deepEqual(next({ ...base, mode: 'auto', replies: 3, decisions: 3, last: { kind: 'reply' } }), { do: 'wait', reason: 'budget' })
 })
 
 test('决策次数用尽后不再请求决策', () => {

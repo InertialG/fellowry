@@ -1,157 +1,130 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { api, ApiError, LoginExpired, type State } from './api.ts'
-import { ExperiencePage } from './experiences.tsx'
+import { Leaf, LibraryBig, Menu as MenuIcon, Plus } from 'lucide-react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Toaster, toast } from 'sonner'
+import { ConsentDialog } from './actions.tsx'
+import { api, ApiError, LoginExpired, type Act, type State } from './api.ts'
+import { Avatar, Button, cn, Drawer } from './components/ui.tsx'
+import { ExperiencePage } from './ExperiencePage.tsx'
+import { HomePage } from './HomePage.tsx'
+import { connect, useServer } from './live.ts'
 import { MemberPage } from './MemberPage.tsx'
 import { ThreadPage } from './ThreadPage.tsx'
-import { hasMouse } from './ui.tsx'
 
-type View = { kind: 'thread' | 'member'; id: string; messageId?: string } | { kind: 'experiences'; id: '' } | null
+type View = { kind: 'home' | 'thread' | 'member' | 'experiences'; id: string; messageId?: string }
 
-/** 刷新后回到原来的页面。 */
+/** 刷新后回到原来的页面。#new/成员 表示和这位成员新开一个讨论。 */
 function viewFromHash(): View {
   if (location.hash === '#experiences') return { kind: 'experiences', id: '' }
-  const match = /^#(thread|member)\/([\w-]+)(?:\/([\w-]+))?$/.exec(location.hash)
-  return match ? { kind: match[1] as 'thread' | 'member', id: match[2]!, messageId: match[3] } : null
+  const match = /^#(thread|member|new)\/([\w-]+)(?:\/([\w-]+))?$/.exec(location.hash)
+  if (!match) return { kind: 'home', id: '' }
+  return { kind: match[1] === 'new' ? 'home' : match[1] as 'thread' | 'member', id: match[2]!, messageId: match[3] }
 }
 
-export function App() {
-  const [state, setState] = useState<State | null>(null)
-  const [view, setView] = useState(viewFromHash)
-  const [error, setError] = useState('')
-  const [offline, setOffline] = useState(false)
-  const [expired, setExpired] = useState(false)
-  const [title, setTitle] = useState('')
-  const [creating, setCreating] = useState(false)
+const readState = () => api<State>('GET', '/state')
 
-  const refresh = useCallback(async () => {
-    try {
-      setState(await api<State>('GET', '/state'))
-      setExpired(false)
-      setOffline(false)
-    } catch (cause) {
-      setExpired(cause instanceof LoginExpired)
-      setOffline(!(cause instanceof LoginExpired))
-    }
+export function App() {
+  const [view, setView] = useState(viewFromHash)
+  const [trouble, setTrouble] = useState<'' | 'expired' | 'offline'>('')
+  const [browsing, setBrowsing] = useState(false)
+  const onError = useCallback((cause: unknown) => setTrouble(cause instanceof LoginExpired ? 'expired' : 'offline'), [])
+  const [state, refresh] = useServer(readState, onError)
+  useEffect(() => { if (state) setTrouble('') }, [state])
+
+  useEffect(() => connect(), [])
+  useEffect(() => {
+    const onHash = () => { setView(viewFromHash()); setBrowsing(false) }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
-  useEffect(() => {
-    void refresh()
-    const timer = setInterval(refresh, 1000)
-    const onHash = () => { setView(viewFromHash()); setError('') }
-    window.addEventListener('hashchange', onHash)
-    return () => { clearInterval(timer); window.removeEventListener('hashchange', onHash) }
-  }, [refresh])
-
-  /** 执行一次用户操作，把失败原因显示在页面上。返回是否成功。 */
-  const act = useCallback(async (work: () => Promise<unknown>) => {
+  /** 执行一次用户操作，把失败原因告诉用户。 */
+  const act = useCallback<Act>(async (work) => {
     try {
       await work()
-      setError('')
       await refresh()
       return true
     } catch (cause) {
-      // 登录过期时另有提示，重新登录后会自动消失。
-      if (cause instanceof LoginExpired) setExpired(true)
-      else setError(cause instanceof ApiError ? cause.message : '连接不上服务，请确认它仍在运行')
+      if (cause instanceof LoginExpired) setTrouble('expired')
+      else toast.error(cause instanceof ApiError ? cause.message : '连接不上服务，请稍后再试')
       return false
     }
   }, [refresh])
 
-  const pageTitle = view?.kind === 'thread' ? state?.threads.find((thread) => thread.id === view.id)?.title
-    : view?.kind === 'member' ? state?.agents.find((agent) => agent.id === view.id)?.name
-      : view?.kind === 'experiences' ? '经验' : undefined
-  useEffect(() => { document.title = pageTitle ? `${pageTitle} · Fellowry` : 'Fellowry' }, [pageTitle])
-  // 讨论页自己定位到最新消息，其他页面从头看起。
-  useEffect(() => { if (view?.kind !== 'thread') window.scrollTo(0, 0) }, [view?.kind, view?.id])
+  const member = view.kind === 'member' ? state?.agents.find((agent) => agent.id === view.id) : undefined
+  const title = view.kind === 'thread' ? state?.threads.find((thread) => thread.id === view.id)?.title
+    : view.kind === 'experiences' ? '经验库' : member?.name
+  useEffect(() => { document.title = title ? `${title} · Fellowry` : 'Fellowry' }, [title])
 
   // 在新标签页登录，本页未保存的内容不会丢；登录后本页会自行恢复。
-  const expiredNotice = expired && (
-    <p role="alert" className="error">登录已过期。<a href="/" target="_blank" rel="noreferrer">重新登录</a>后回到本页即可继续。</p>
+  const notice = trouble === 'expired'
+    ? <>登录已过期。<a className="underline underline-offset-4" href="/" target="_blank" rel="noreferrer">重新登录</a>后回到本页即可继续。</>
+    : trouble === 'offline' ? '连接不上服务，正在重试。' : null
+
+  if (!state) return <div className="grid h-dvh place-items-center p-6 text-sm text-muted-foreground"><p role="status">{notice ?? '正在读取'}</p></div>
+
+  const openMenu = (
+    <Button variant="ghost" size="icon" className="-ml-2 md:hidden" aria-label="打开菜单" onClick={() => setBrowsing(true)}><MenuIcon className="size-5!" /></Button>
   )
-
-  if (!state) return <div className="empty">{expiredNotice || (offline ? '连接不上服务，正在重试。' : '正在读取。')}</div>
-
-  const createThread = async (event: FormEvent) => {
-    event.preventDefault()
-    if (creating) return
-    setCreating(true)
-    await act(async () => {
-      const thread = await api<{ id: string }>('POST', '/threads', { title })
-      setTitle((current) => (current === title ? '' : current))
-      location.hash = `thread/${thread.id}`
-    })
-    setCreating(false)
-  }
-  const archived = state.threads.filter((thread) => thread.archivedAt !== null)
-  const threadLink = (thread: State['threads'][number]) => (
-    <a key={thread.id} href={`#thread/${thread.id}`} aria-current={view?.id === thread.id ? 'page' : undefined}>
-      {thread.title}
-      {thread.workingAgentId && (
-        <small className="working">{state.agents.find((agent) => agent.id === thread.workingAgentId)?.name}正在回答</small>
-      )}
-    </a>
-  )
-  const member = view?.kind === 'member' ? state.agents.find((agent) => agent.id === view.id) : undefined
-
   return (
-    <>
-      {(expiredNotice || error || offline) && (
-        <div className="notices">
-          {expiredNotice}
-          {(error || offline) && (
-            <p role="alert" className="error">
-              {error || '连接不上服务，正在重试。'}
-              {error && <button onClick={() => setError('')}>知道了</button>}
-            </p>
-          )}
-        </div>
-      )}
-      <div className={view ? 'layout viewing' : 'layout'}>
-        <nav>
-          <h1>Fellowry</h1>
-          <h2>讨论</h2>
-          <form className="row" onSubmit={createThread}>
-            <input aria-label="新讨论的主题" placeholder="想讨论什么？" autoFocus={!view && hasMouse()} maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
-            <button className="primary" disabled={!title.trim() || creating}>新建</button>
-          </form>
-          {state.threads.length === 0 && <p className="hint">写下一个主题，新建后邀请成员加入，就可以开始提问。</p>}
-          {state.threads.filter((thread) => thread.archivedAt === null).map(threadLink)}
-          {archived.length > 0 && <details><summary>已归档 {archived.length} 个</summary>{archived.map(threadLink)}</details>}
-          <h2>成员</h2>
-          {state.agents.length === 0 && <p className="hint">在讨论里邀请后会出现在这里。</p>}
-          {state.agents.map((agent) => {
-            const working = state.threads.filter((thread) => thread.workingAgentId === agent.id).length
-            return (
-              <a key={agent.id} href={`#member/${agent.id}`} aria-current={view?.id === agent.id ? 'page' : undefined}>
-                {agent.name}
-                {working > 0 && <small className="working">正在 {working} 个讨论中工作</small>}
-              </a>
-            )
-          })}
-          <h2>积累</h2>
-          <a href="#experiences" aria-current={view?.kind === 'experiences' ? 'page' : undefined}>经验（{state.experiences.length}）</a>
-        </nav>
-        <main>
-          {view?.kind === 'thread' && <ThreadPage key={view.id} id={view.id} messageId={view.messageId} state={state} act={act} />}
-          {view?.kind === 'experiences' && <ExperiencePage state={state} act={act} />}
-          {member && <MemberPage key={member.id} agent={member} state={state} act={act} />}
-          {view?.kind === 'member' && !member && <p className="empty">找不到这位成员。<a href="#">返回列表</a></p>}
-          {!view && <Welcome />}
+    <div className="flex h-dvh flex-col">
+      {notice && <p role="alert" className="shrink-0 bg-danger px-4 py-2 text-center text-sm text-background">{notice}</p>}
+      <div className="flex min-h-0 flex-1">
+        <aside className="hidden w-68 shrink-0 border-r bg-panel md:block"><Sidebar state={state} view={view} /></aside>
+        <Drawer side="left" open={browsing} onClose={() => setBrowsing(false)} title="菜单"><Sidebar state={state} view={view} /></Drawer>
+        <main className="min-w-0 flex-1">
+          {view.kind === 'home' && <HomePage key={view.id} state={state} act={act} memberId={view.id} menu={openMenu} />}
+          {view.kind === 'thread' && <ThreadPage key={view.id} id={view.id} messageId={view.messageId} state={state} act={act} menu={openMenu} />}
+          {view.kind === 'experiences' && <ExperiencePage state={state} act={act} menu={openMenu} />}
+          {member && <MemberPage key={member.id} agent={member} state={state} act={act} menu={openMenu} />}
+          {view.kind === 'member' && !member && <p className="p-10 text-center text-sm text-muted-foreground">找不到这位成员。<a className="text-primary underline" href="#">回到首页</a></p>}
         </main>
       </div>
-    </>
+      <ConsentDialog />
+      <Toaster position="top-center" theme="system" offset={16} />
+    </div>
   )
 }
 
-function Welcome() {
+function Sidebar({ state, view }: { state: State; view: View }) {
+  const open = state.threads.filter((thread) => thread.archivedAt === null)
+  const archived = state.threads.filter((thread) => thread.archivedAt !== null)
+  const link = (href: string, current: boolean, children: ReactNode) => (
+    <a key={href} href={href} aria-current={current ? 'page' : undefined}
+      className={cn('flex min-h-9 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm hover:bg-foreground/5', current && 'bg-foreground/8 font-medium')}>
+      {children}
+    </a>
+  )
+  const threadLink = (thread: State['threads'][number]) => link(`#thread/${thread.id}`, view.id === thread.id, (
+    <>
+      <span className="min-w-0 flex-1 truncate">{thread.title}</span>
+      {thread.working === 1 && <span role="img" aria-label="正在回答" className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />}
+    </>
+  ))
+  const heading = 'px-2.5 pb-1 pt-5 text-xs font-medium text-muted-foreground'
   return (
-    <div className="welcome">
-      <h2>和一支会成长的 AI 团队一起工作</h2>
-      <ol>
-        <li><strong>新建讨论</strong><span>每个主题一个讨论，内容互不相通。</span></li>
-        <li><strong>邀请成员并提问</strong><span>可以找合作过的成员，也可以邀请新成员。同一位成员能同时参与多个讨论。</span></li>
-        <li><strong>保存经验</strong><span>把有用的做法存下来，教给所有成员，或只留给一位。下次提问时会自动带上，发送前可以取消。</span></li>
-      </ol>
-    </div>
+    <nav className="flex h-full flex-col gap-0.5 overflow-y-auto p-3">
+      <a href="#" className="mb-3 flex items-center gap-2 px-2 py-1 text-[15px] font-semibold"><img src="/icon.svg" alt="" className="size-6" />Fellowry</a>
+      <Button asChild className="justify-start"><a href="#"><Plus />新讨论</a></Button>
+      <h2 className={heading}>讨论</h2>
+      {open.length === 0 && <p className="px-2.5 text-xs leading-5 text-muted-foreground">还没有讨论。</p>}
+      {open.map(threadLink)}
+      {archived.length > 0 && (
+        <details><summary className="px-2.5 py-1.5 text-xs text-muted-foreground">已归档 {archived.length} 个</summary>{archived.map(threadLink)}</details>
+      )}
+      <h2 className={heading}>成员</h2>
+      {state.agents.length === 0 && <p className="px-2.5 text-xs leading-5 text-muted-foreground">开始讨论后，成员会留在这里。</p>}
+      {state.agents.map((agent) => {
+        const learned = state.experiences.filter((item) => item.ownerId === agent.id && item.enabled === 1 && item.replacedBy === null).length
+        return link(`#member/${agent.id}`, view.id === agent.id, (
+          <>
+            <Avatar id={agent.id} name={agent.name} size="sm" />
+            <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+            {learned > 0 && <span className="inline-flex items-center gap-0.5 text-xs font-normal text-growth-foreground" title={`${learned} 条个人经验`}><Leaf className="size-3" />{learned}</span>}
+          </>
+        ))
+      })}
+      <h2 className={heading}>积累</h2>
+      {link('#experiences', view.kind === 'experiences', <><LibraryBig className="size-4 text-muted-foreground" /><span className="flex-1">经验库</span><span className="text-xs text-muted-foreground">{state.experiences.length}</span></>)}
+    </nav>
   )
 }

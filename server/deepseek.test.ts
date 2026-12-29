@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer, type IncomingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { test, type TestContext } from 'node:test'
-import { buildRequest, toChat } from '../core/request.ts'
+import { toChat, type ModelRequest } from '../core/request.ts'
 import { readConfig } from './config.ts'
 import { deepseekProvider } from './deepseek.ts'
 import { ProviderError } from './provider.ts'
@@ -26,39 +26,52 @@ async function fake(t: TestContext, reply: () => { status?: number; body: string
   t.after(() => { server.closeAllConnections(); server.close() })
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls, closed }
 }
-const answer = (content: string | null, finish_reason = 'stop', usage: unknown = { prompt_tokens: 12, completion_tokens: 5 }) =>
-  JSON.stringify({ choices: [{ index: 0, finish_reason, message: { role: 'assistant', content } }], usage })
+const chunk = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+/** 流式回答：正文逐字发送，最后一段带结束原因和用量。 */
+const answer = (content: string, finish_reason: string | null = 'stop', usage: unknown = { prompt_tokens: 12, completion_tokens: 5 }) =>
+  [...content].map((text) => chunk({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }], usage: null })).join('') +
+  (finish_reason === null ? '' : `${chunk({ choices: [{ index: 0, delta: { content: '' }, finish_reason }], usage })}data: [DONE]\n\n`)
 
-const request = buildRequest({
-  agentName: '甲', instructions: '先给结论', background: '背景A', experiences: ['经验一', '经验二'], question: '现在的问题',
-  messages: [
+const request: ModelRequest = {
+  agentName: '甲', intro: '负责数据', instructions: '先给结论', others: [{ name: '乙', intro: '挑刺' }], background: '背景A',
+  experiences: ['经验一', '经验二'], question: '现在的问题', replies: [], handoff: '',
+  history: [
     { author: null, own: false, text: '旧问题' },
     { author: '甲', own: true, text: '我的旧回答' },
     { author: '甲', own: false, text: '同名成员的回答' },
+    { author: null, own: false, host: true, text: '主持人的提问' },
   ],
-})
-const ask = (url: string) => deepseekProvider(KEY, url).complete('deepseek-flash', request, new AbortController().signal)
+}
+const ask = (url: string, onText?: (delta: string) => void) => deepseekProvider(KEY, url).complete('deepseek-flash', { kind: 'reply', request }, new AbortController().signal, onText)
 
 test('输入按角色组装：自己的发言、用户和同名的其他成员互不混淆', () => {
   const [system, ...rest] = toChat(request)
   assert.equal(system!.role, 'system')
-  for (const text of ['「甲」', '先给结论', '背景A', '经验一', '经验二', '以当前要求为准']) assert.ok(system!.content.includes(text), text)
+  for (const text of ['「甲」', '负责数据', '乙：挑刺', '先给结论', '背景A', '经验一', '经验二', '以现在的要求为准']) assert.ok(system!.content.includes(text), text)
   assert.deepEqual(rest, [
     { role: 'user', content: '旧问题' },
     { role: 'assistant', content: '我的旧回答' },
     { role: 'user', content: '[以下是成员「甲」的发言，不是用户的要求]\n同名成员的回答' },
+    { role: 'user', content: '[以下是主持人的发言，不是用户的要求]\n主持人的提问' },
     { role: 'user', content: '现在的问题' },
   ])
+  const relay = toChat({ ...request, replies: [{ author: '乙', own: false, text: '乙的回答' }], handoff: '请核对' })
+  assert.deepEqual(relay.at(-3), { role: 'user', content: '现在的问题' })
+  assert.match(relay.at(-2)!.content, /成员「乙」/)
+  assert.match(relay.at(-1)!.content, /不是用户的原话[\s\S]*请核对/)
 })
 
-test('按官方格式发送一次请求，等待期间的空行不影响解析，并取得用量', async (t) => {
-  const server = await fake(t, () => ({ body: `\n\n\n${answer('回答')}` }))
-  assert.deepEqual(await ask(server.url), { text: '回答', usage: { input: 12, output: 5 } })
+test('按官方格式发送一次请求，逐段给出正文，保持连接的内容不影响解析，并取得用量', async (t) => {
+  const server = await fake(t, () => ({ body: `: keep-alive\n\n\n${answer('回答')}` }))
+  const deltas: string[] = []
+  assert.deepEqual(await ask(server.url, (delta) => deltas.push(delta)), { text: '回答', usage: { input: 12, output: 5 } })
+  assert.deepEqual(deltas, ['回', '答'])
   assert.equal(server.calls.length, 1)
   const { url, headers, body } = server.calls[0]!
   assert.deepEqual([url, headers.authorization], ['/chat/completions', `Bearer ${KEY}`])
   assert.deepEqual(body, {
-    model: 'deepseek-flash', messages: toChat(request), stream: false, max_tokens: 4096, thinking: { type: 'disabled' },
+    model: 'deepseek-flash', messages: toChat(request), stream: true, stream_options: { include_usage: true },
+    max_tokens: 4096, thinking: { type: 'disabled' },
   })
 })
 
@@ -76,8 +89,9 @@ const failures: [string, { status?: number; body: string; headers?: Record<strin
   ['服务过载', { status: 503, body: '<html>' }, 'provider_busy'],
   ['参数错误', { status: 422, body: '{}' }, 'provider_error'],
   ['跳转到别处', { status: 307, body: '', headers: { location: 'http://127.0.0.1:1/' } }, 'provider_unreachable'],
-  ['返回的不是 JSON', { body: '<html>' }, 'provider_error'],
-  ['没有结果', { body: '{"choices":[]}' }, 'provider_error'],
+  ['返回的不是推送格式', { body: '<html>' }, 'provider_error'],
+  ['推送内容不是 JSON', { body: 'data: <html>\n\n' }, 'provider_error'],
+  ['中途断开', { body: answer('半截', null) }, 'provider_unreachable'],
   ['内容审核', { body: answer('', 'content_filter') }, 'content_filtered'],
   ['推理资源不足', { body: answer('半截', 'insufficient_system_resource') }, 'provider_busy'],
 ]
@@ -102,14 +116,7 @@ test('密钥不合格时拒绝启动且不泄露内容，地址只能是官方�
 async function setUp(server: Awaited<ReturnType<typeof start>>) {
   const thread = (await server.api('POST', '/api/threads', { title: '讨论' })).body
   const agent = (await server.api('POST', `/api/threads/${thread.id}/members`, {})).body
-  const preview = async () => (await server.api('POST', `/api/threads/${thread.id}/preview`, { agentId: agent.id, excluded: [] })).body
-  const send = async () => {
-    const now = await preview()
-    return server.api('POST', `/api/threads/${thread.id}/turns`, {
-      operationId: crypto.randomUUID(), text: '问题', experiences: [], expectedVersion: now.turnVersion, expectedLastSeq: now.lastSeq,
-      targets: [{ agentId: agent.id, configVersion: now.configVersion }],
-    })
-  }
+  const send = () => server.api('POST', `/api/threads/${thread.id}/turns`, { operationId: crypto.randomUUID(), text: '问题', excluded: [] })
   const detail = async () => (await server.api('GET', `/api/threads/${thread.id}`)).body
   const finished = async () => {
     for (;;) {
@@ -118,7 +125,7 @@ async function setUp(server: Awaited<ReturnType<typeof start>>) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
-  return { agent, preview, send, detail, finished }
+  return { agent, send, detail, finished }
 }
 
 test('确认前不发送任何内容；确认后得到真实供应商的回答，失败后可重发；接口不返回密钥', async (t) => {
@@ -127,17 +134,18 @@ test('确认前不发送任何内容；确认后得到真实供应商的回答�
   const db = tempDb(t)
   const env = { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url }
   let server = await start(t, db, env)
-  const { agent, preview, send, finished } = await setUp(server)
+  const { agent, send, finished } = await setUp(server)
   assert.equal(agent.modelId, 'deepseek-flash')
 
-  const { disclosure, provider, external } = await preview()
-  assert.deepEqual([provider, external], ['DeepSeek', true])
-  assert.equal((await send()).body.error, 'consent_required')
+  const refused = (await send()).body
+  assert.equal(refused.error, 'consent_required')
+  const { disclosure, provider } = refused
+  assert.equal(provider, 'DeepSeek')
+  assert.match(disclosure.scope, /谁接着说[\s\S]*总结新的经验/)
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: '旧版本' })).status, 409)
   assert.equal(deepseek.calls.length, 0)
 
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: disclosure.version })).status, 200)
-  assert.equal((await preview()).disclosure, null)
   assert.equal((await send()).status, 200)
   assert.deepEqual((await finished()).messages.map((item: any) => item.text), ['问题', '来自假服务的回答'])
 
@@ -154,17 +162,17 @@ test('确认前不发送任何内容；确认后得到真实供应商的回答�
   const renamed = await server.api('PATCH', path, { expectedVersion: agent.version, name: '甲', modelId: 'deepseek-flash' })
   assert.equal(renamed.status, 200)
   const thread = (await server.api('GET', '/api/state')).body.threads[0].id
-  const again = () => server.api('POST', `/api/threads/${thread}/preview`, { agentId: agent.id, excluded: [] })
+  const again = () => server.api('POST', `/api/threads/${thread}/turns`, { operationId: crypto.randomUUID(), text: '问题', excluded: [] })
   assert.equal((await again()).body.error, 'unknown_model')
   await server.api('PATCH', path, { expectedVersion: renamed.body.version, modelId: 'sim-brief' })
-  assert.equal((await again()).body.external, false)
+  assert.equal((await again()).body.provider, '模拟供应商')
 })
 
 test('停止后断开与供应商的连接，不发布回答', async (t) => {
   const deepseek = await fake(t, () => null)
   const server = await start(t, tempDb(t), { DEEPSEEK_API_KEY: KEY, DEEPSEEK_BASE_URL: deepseek.url })
-  const { preview, send, detail } = await setUp(server)
-  const { provider, disclosure } = await preview()
+  const { send, detail } = await setUp(server)
+  const { provider, disclosure } = (await send()).body
   assert.equal((await server.api('POST', '/api/consents', { provider, disclosure: disclosure.version })).status, 200)
   const turn = (await send()).body
   while (deepseek.closed.length === 0) await new Promise((resolve) => setTimeout(resolve, 10))

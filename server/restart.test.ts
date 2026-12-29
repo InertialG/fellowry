@@ -15,11 +15,7 @@ test('进程被强制结束后重启：已发布内容还在，两处未完成�
     threads.push(thread.id)
   }
   const ask = async (id: string, input: object) => {
-    const { turnVersion, messages } = (await server.api('GET', `/api/threads/${id}`)).body
-    return server.api('POST', `/api/threads/${id}/turns`, {
-      operationId: crypto.randomUUID(), experiences: [], expectedVersion: turnVersion, expectedLastSeq: messages.length,
-      targets: [{ agentId: agent.id, configVersion: agent.configVersion }], ...input,
-    })
+    return server.api('POST', `/api/threads/${id}/turns`, { operationId: crypto.randomUUID(), excluded: [], ...input })
   }
   const finished = async (turnId: string) => {
     for (;;) {
@@ -68,10 +64,9 @@ test('同一数据库不能同时启动第二个进程，换端口或换路径�
   const db = tempDb(t)
   const first = await start(t, db)
   const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
-  const agent = (await first.api('POST', `/api/threads/${thread.id}/members`, {})).body
+  await first.api('POST', `/api/threads/${thread.id}/members`, {})
   const turn = (await first.api('POST', `/api/threads/${thread.id}/turns`, {
-    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题', experiences: [],
-    targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
+    operationId: 'op', text: '[延迟 60] 问题', excluded: [],
   })).body
   assert.equal(turn.status, 'active')
 
@@ -89,10 +84,9 @@ test('收到停止信号后正常退出，未完成的回答标为中断，重�
   const db = tempDb(t)
   const first = await start(t, db)
   const thread = (await first.api('POST', '/api/threads', { title: '讨论' })).body
-  const agent = (await first.api('POST', `/api/threads/${thread.id}/members`, {})).body
+  await first.api('POST', `/api/threads/${thread.id}/members`, {})
   await first.api('POST', `/api/threads/${thread.id}/turns`, {
-    operationId: 'op', expectedVersion: thread.turnVersion + 1, expectedLastSeq: 0, text: '[延迟 60] 问题', experiences: [],
-    targets: [{ agentId: agent.id, configVersion: agent.configVersion }],
+    operationId: 'op', text: '[延迟 60] 问题', excluded: [],
   })
   assert.equal(await first.stop(), 0)
   // 数据已全部并入主文件，此时复制单个文件即为完整备份。
@@ -101,4 +95,23 @@ test('收到停止信号后正常退出，未完成的回答标为中断，重�
   const second = await start(t, db)
   const { latestTurn, messages } = (await second.api('GET', `/api/threads/${thread.id}`)).body
   assert.deepEqual([latestTurn.status, latestTurn.reason, messages.length], ['interrupted', 'server_restarted', 1])
+})
+
+test('页面连上后收到变化通知和逐段生成的正文；服务停止时连接不拖住退出', async (t) => {
+  const server = await start(t, tempDb(t))
+  const thread = (await server.api('POST', '/api/threads', { title: '讨论', members: [{ name: '甲', intro: '写作' }] })).body
+  const response = await fetch(`${server.url}/api/events`)
+  assert.match(response.headers.get('content-type')!, /event-stream/)
+  await server.api('POST', `/api/threads/${thread.id}/turns`, { operationId: 'op', text: '[延迟 1] 问题', excluded: [] })
+  let received = ''
+  for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+    received += chunk
+    if ((received.match(/event: text/g) ?? []).length >= 3) break
+  }
+  assert.match(received, /event: drafts\ndata: \[\]/)
+  assert.match(received, /event: changed/)
+  void fetch(`${server.url}/api/events`).then((item) => item.text()).catch(() => {})
+  const began = Date.now()
+  assert.equal(await server.stop(), 0)
+  assert.ok(Date.now() - began < 3500)
 })

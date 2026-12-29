@@ -1,18 +1,23 @@
 import type { ModelProfile } from '../server/provider.ts'
-import type { Agent, Experience, Provided, Store, Turn } from '../server/store.ts'
+import type { Agent, Provided, Store, Turn } from '../server/store.ts'
 
-export type { Agent, Experience, Provided, Turn }
-export type State = { models: ModelProfile[]; agents: Agent[]; threads: ReturnType<Store['listThreads']>; experiences: Experience[] }
-/** 执行一次用户操作，返回是否成功。 */
-export type Act = (work: () => Promise<unknown>) => Promise<boolean>
+export type { Agent, Provided, Turn }
+export type Experience = ReturnType<Store['describeExperiences']>[number]
+export type ThreadItem = ReturnType<Store['listThreads']>[number]
+export type State = { models: ModelProfile[]; agents: Agent[]; threads: ThreadItem[]; experiences: Experience[] }
 export type ThreadDetail = ReturnType<Store['threadDetail']>
-export type Preview = ReturnType<Store['preview']>
+export type AgentHistory = ReturnType<Store['agentHistory']>
+export type Disclosure = NonNullable<ModelProfile['disclosure']>
+/** 执行一次用户操作，失败时提示原因。返回是否成功。 */
+export type Act = (work: () => Promise<unknown>) => Promise<boolean>
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  readonly body: Record<string, unknown>
+  constructor(status: number, message: string, body: Record<string, unknown> = {}) {
     super(message)
     this.status = status
+    this.body = body
   }
 }
 
@@ -33,6 +38,6 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   })
   if (response.status === 401 || response.type === 'opaqueredirect') throw new LoginExpired()
   const value = await response.json()
-  if (!response.ok) throw new ApiError(response.status, value.message)
+  if (!response.ok) throw new ApiError(response.status, value.message, value)
   return value as T
 }

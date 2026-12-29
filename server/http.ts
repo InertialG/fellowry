@@ -3,17 +3,19 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, normalize, sep } from 'node:path'
 import { KeysUnavailable, type Access } from './access.ts'
 import type { Engine } from './engine.ts'
+import type { Live } from './live.ts'
 import { AppError, type Store } from './store.ts'
 
 const MAX_BODY = 256 * 1024
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 }
 
-/** 页面只加载自身资源，且不允许被其他网站嵌入。 */
+/** 页面只加载自身资源，且不允许被其他网站嵌入。组件库会在页面里插入样式，因此放行内联样式，脚本不放行。 */
 const SECURITY_HEADERS = {
-  'content-security-policy': "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
 }
@@ -22,12 +24,13 @@ export type Gate = { publicHostname: string | null; access: Pick<Access, 'verify
 
 type Handler = (params: string[], body: Fields) => unknown
 
-export function createApp(store: Store, engine: Engine, staticDir: string, { publicHostname, access }: Gate): Server {
+export function createApp(store: Store, engine: Engine, live: Live, staticDir: string, { publicHostname, access }: Gate): Server {
   const routes: [method: string, pattern: RegExp, handler: Handler][] = [
     ['GET', /^\/api\/state$/, () => ({
-      models: store.models, agents: store.listAgents(), threads: store.listThreads(), experiences: store.listExperiences(),
+      models: store.models, agents: store.listAgents(), threads: store.listThreads(), experiences: store.describeExperiences(),
     })],
     ['POST', /^\/api\/agents$/, (_, body) => store.createAgent(agentFields(body))],
+    ['GET', /^\/api\/agents\/([^/]+)\/history$/, ([id]) => store.agentHistory(id!)],
     ['PATCH', /^\/api\/agents\/([^/]+)$/, ([id], body) =>
       store.updateAgent(id!, { expectedVersion: body.integer('expectedVersion'), ...agentFields(body) })],
     ['DELETE', /^\/api\/agents\/([^/]+)$/, ([id], body) => {
@@ -54,38 +57,36 @@ export function createApp(store: Store, engine: Engine, staticDir: string, { pub
       store.consent(body.text('provider', 100), body.text('disclosure', 100))
       return {}
     }],
-    ['GET', /^\/api\/trial$/, () => store.trialEvents()],
     ['POST', /^\/api\/threads$/, (_, body) =>
-      store.createThread({ title: body.text('title', 100), background: body.optionalText('background', 20_000) })],
-    ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
-    ['PATCH', /^\/api\/threads\/([^/]+)$/, ([id], body) =>
-      store.updateBackground(id!, {
-        expectedVersion: body.integer('expectedVersion'), background: body.string('background', 20_000),
+      store.createThread({
+        title: body.text('title', 100), background: body.optionalText('background', 20_000),
+        members: body.has('members') ? body.objects('members').map(memberFields) : [],
       })],
+    ['GET', /^\/api\/threads\/([^/]+)$/, ([id]) => store.threadDetail(id!)],
+    ['PATCH', /^\/api\/threads\/([^/]+)$/, ([id], body) => (body.has('title')
+      ? store.renameThread(id!, body.text('title', 100))
+      : store.updateBackground(id!, {
+        expectedVersion: body.integer('expectedVersion'), background: body.string('background', 20_000),
+      }))],
     ['DELETE', /^\/api\/threads\/([^/]+)$/, ([id], body) => {
       store.deleteThread(id!, body.objects('experiences').map((item) => ({ ...experienceRef(item), keep: item.boolean('keep') })))
       return {}
     }],
     ['POST', /^\/api\/threads\/([^/]+)\/archive$/, ([id], body) => store.setArchived(id!, body.boolean('archived'))],
-    ['POST', /^\/api\/threads\/([^/]+)\/members$/, ([id], body) => store.invite(id!, body.optionalText('agentId', 100))],
+    ['POST', /^\/api\/threads\/([^/]+)\/members$/, ([id], body) => store.invite(id!, memberFields(body))],
     ['DELETE', /^\/api\/threads\/([^/]+)\/members\/([^/]+)$/, ([id, agentId]) => {
       store.removeMember(id!, agentId!)
       return {}
     }],
-    ['POST', /^\/api\/threads\/([^/]+)\/preview$/, ([id], body) =>
-      store.preview(id!, {
-        agentId: body.text('agentId', 100), text: body.optionalString('text', 20_000), retryOf: body.optionalText('retryOf', 100),
-        excluded: body.objects('excluded').map((item) => item.text('id', 100)),
-      })],
+    ['POST', /^\/api\/threads\/([^/]+)\/reflect$/, ([id]) => {
+      store.requestReflection(id!)
+      return {}
+    }],
     ['POST', /^\/api\/threads\/([^/]+)\/turns$/, ([id], body) =>
       store.createTurn(id!, {
         operationId: body.text('operationId', 100),
-        expectedVersion: body.integer('expectedVersion'),
-        expectedLastSeq: body.integer('expectedLastSeq'),
-        targets: body.objects('targets').map((item) => ({
-          agentId: item.text('agentId', 100), configVersion: item.integer('configVersion'),
-        })),
-        experiences: body.objects('experiences').map(experienceRef),
+        targetId: body.optionalText('targetId', 100),
+        excluded: body.objects('excluded').map((item) => item.text('id', 100)),
         text: body.optionalText('text', 20_000),
         retryOf: body.optionalText('retryOf', 100),
       })],
@@ -108,6 +109,7 @@ export function createApp(store: Store, engine: Engine, staticDir: string, { pub
       if (access) await authenticate(access, request)
       if (!path.startsWith('/api/')) return await serveStatic(staticDir, path, request, response)
 
+      if (path === '/api/events' && request.method === 'GET') return live.connect(response, store.drafts(), SECURITY_HEADERS)
       const matches = routes.filter(([, pattern]) => pattern.test(path))
       if (matches.length === 0) throw new AppError(404, 'not_found', '没有这个接口')
       const route = matches.find(([method]) => method === request.method)
@@ -134,6 +136,10 @@ function agentFields(body: Fields) {
     instructions: body.optionalString('instructions', 10_000),
     modelId: body.optionalText('modelId', 100),
   }
+}
+
+function memberFields(body: Fields) {
+  return { agentId: body.optionalText('agentId', 100), ...agentFields(body) }
 }
 
 function experienceRef(item: Fields) {

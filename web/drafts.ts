@@ -23,3 +23,5 @@ export function useDraft(threadId: string): Draft {
     () => drafts.get(threadId) ?? EMPTY,
   )
 }
+
+export const currentDraft = (threadId: string): Draft => drafts.get(threadId) ?? EMPTY
