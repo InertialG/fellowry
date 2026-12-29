@@ -27,7 +27,7 @@ export async function run(provider: Provider, model: string, call: Call, into: T
   const started = Date.now()
   into.calls++
   try {
-    const { text, usage } = await provider.complete(model, call, AbortSignal.timeout(call.kind === 'reply' ? 60_000 : 12_000))
+    const { text, usage } = await provider.complete(model, call, AbortSignal.timeout(call.kind === 'reply' || call.kind === 'speak' ? 60_000 : 12_000))
     into.ms.push(Date.now() - started)
     if (usage) {
       const { input, output, cached = 0 } = usage

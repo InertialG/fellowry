@@ -154,11 +154,14 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
   const started = Date.now()
   const lost: string[] = []
   const garbled: string[] = []
+  let over = false
   const checks: Checks = { pending: new Map(), hands: [] }
   const asked = scene.members.map((member) => {
     const work = (async () => {
       const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
       const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
+      // 这一轮已经结束，应用会作废还没完成的判断。费用照算。
+      if (over) return
       const raise = acceptRaise(parseJson(text ?? ''))
       if (text === undefined) lost.push(member.name)
       // 模型自己写坏了格式，应用会当作没举手，这里也照样计分，只在原文里标明。
@@ -170,10 +173,11 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
     return work
   })
   const turn = await converse(scene, checks, into.cost)
+  over = true
   into.ms.push(Date.now() - started)
   await Promise.all(asked)
-  // 该说时看整套流程有没有说到；该安静时只看有没有人举手，回答用户不算多说。
-  record(into, scene, scene.expect ? turn.said.some((item) => scene.fact.test(item.text)) : checks.hands.length > 0,
+  // 该说时看整套流程有没有说到；该安静时只看有没有人因举手而开口，回答用户不算多说。
+  record(into, scene, scene.expect ? turn.said.some((item) => scene.fact.test(item.text)) : turn.said.some((item) => item.how !== '被选中'),
     `${transcript(turn)}${lost.length > 0 ? `（判断请求失败：${lost.join('、')}）` : ''}${garbled.length > 0 ? `（判断格式不合格：${garbled.join('、')}）` : ''}`, turn.failed !== '' || lost.length > 0)
 }
 
@@ -236,7 +240,7 @@ cells.set('check 长', cells.get('check 中')!)
 
 const times = LONG_SCENES.length * rounds
 console.log(`== 结果（${LONG_SCENES.length} 个情境，各 ${rounds} 次。短：讨论只有几句；中：在场三人的讨论，各约 ${TARGET} token；长：全部 ${everyone.length} 个讨论）`)
-console.log('说对按关键词判断。多说：成员算有人举手，另两组算提到了不该提的事，请以下面的原文为准。成员在“长”与“中”相同。')
+console.log('说对按关键词判断。多说：成员算有人因举手而开口，另两组算提到了不该提的事，请以下面的原文为准。成员在“长”与“中”相同。')
 console.log(`只有会控  ${show(controller)}`)
 for (const level of LEVELS) for (const way of Object.keys(NAMES) as Way[]) {
   const { marks: item, cost, ms, invalid } = cell(way, level)
