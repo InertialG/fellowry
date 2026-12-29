@@ -113,7 +113,9 @@ export class Engine {
     try {
       for (;;) {
         if (signal.aborted) return
-        const present = store.members(roomId).map((item) => item.id)
+        // 一轮当中可能有人进出。刚请来的也算，除非还没确认过 TA 的模型供应商。
+        const here = store.members(roomId).filter((item) => store.consented(item))
+        const present = here.map((item) => item.id)
         if (present.length === 0) break
         // 举手的依据已经被用户删掉的，不算数。
         for (const item of [...hands]) if (store.fork(item.forkId)?.status !== 'raised') hands.splice(hands.indexOf(item), 1)
@@ -131,9 +133,9 @@ export class Engine {
         if (step.do === 'hold') { await Promise.race(thinking.values()); continue }
         if (step.do === 'decide') {
           decisions++
-          const action = await this.#decide(round, members.filter((item) => present.includes(item.id) && item.id !== previous), replies, decisions === 1, signal)
+          const action = await this.#decide(round, here.filter((item) => item.id !== previous), replies, decisions === 1, signal)
           if (signal.aborted) return
-          const still = store.members(roomId).map((item) => item.id)
+          const still = store.members(roomId).filter((item) => item.id !== previous && store.consented(item)).map((item) => item.id)
           // 会控想的时候，被请的那位已经移出：从剩下的人里重新请。
           if (action?.action === 'agent' && !still.includes(action.id)) continue
           // 会控出错时不让讨论卡住：先听举手的，还没人说过就请第一位。
@@ -142,7 +144,7 @@ export class Engine {
           continue
         }
 
-        const agent = members.find((item) => item.id === step.agentId)!
+        const agent = here.find((item) => item.id === step.agentId)!
         const hand = hands.find((item) => item.agentId === agent.id)
         if (hand) hands.splice(hands.indexOf(hand), 1)
         const picked = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === agent.id ? last.action.text : ''
@@ -171,18 +173,20 @@ export class Engine {
       quit.abort()
     }
     this.#live?.changed()
-    this.#tidy(roomId, members)
+    this.#tidy(roomId)
   }
 
   /** 用户从几支里挑中一支。 */
   choose(forkId: string): void {
     this.#store.choose(forkId)
     const { roomId } = this.#store.fork(forkId)!
-    this.#tidy(roomId!, this.#store.members(roomId!))
+    this.#tidy(roomId!)
   }
 
   /** 说完之后：更新公共记录，整理太长的主干。没开口的成员读过的内容也会并回，所以每位都看一下。 */
-  #tidy(roomId: string, members: readonly Agent[]): void {
+  #tidy(roomId: string): void {
+    const members = this.#store.members(roomId)
+    if (members.length === 0) return
     this.#record(roomId, members[0]!)
     for (const { id } of members) void this.fold(id).catch(() => {})
   }

@@ -314,6 +314,18 @@ test('会控请的人在决定期间被移出，就从剩下的人里重新请',
   assert.deepEqual(said(room), ['用户：问题', '乙：乙的回答'])
 })
 
+test('决定期间成员全部换了人，由新来的回答', async () => {
+  const room = open('讨论', '甲', '乙')
+  const slow = gate()
+  answer = (call) => (call.kind === 'decide' && calls.filter((item) => item.kind === 'decide').length === 1 ? slow.promise : undefined)
+  begin(room, '问题'); await pause(1)
+  store.join(room.id, { name: '丙' })
+  store.leave(room.id, idOf('甲')); store.leave(room.id, idOf('乙'))
+  slow.resolve(scores(4, 0))
+  await engine.idle()
+  assert.deepEqual(said(room), ['用户：问题', '丙：丙的回答'])
+})
+
 test('两轮挨得很近时，公共记录一份一份整理，改掉的决定不会被旧结果写回来', async () => {
   const room = open('发布', '甲')
   const slow = gate()
