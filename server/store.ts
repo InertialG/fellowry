@@ -130,7 +130,7 @@ type RunRow = {
   questionId: string; experiences: string; replies: number; decisions: number; checkId: string | null
 }
 type CheckRow = {
-  id: string; turnId: string; agentId: string; configVersion: number; sourceId: string | null; status: string; model: string; point: string
+  id: string; turnId: string; agentId: string; configVersion: number; sourceId: string | null; status: string; model: string; point: string; experiences: string
   threadId: string; questionId: string; turnStatus: string; excluded: string
 }
 type Branch = { base: ChatMessage[]; refs: StoredRef[] }
@@ -501,7 +501,8 @@ export class Store {
       this.#openThread(threadId)
       this.#run('DELETE FROM notes WHERE id = ?', id)
       this.#advance(threadId, 'superseded', 'background_changed')
-      this.#dropOutdatedRuns()
+      // 别处正依据这个讨论作的判断，可能用到了删掉的这条。
+      this.#dropOutdatedRuns(threadId)
     })
     this.#purge()
   }
@@ -900,15 +901,25 @@ export class Store {
 
   #checkRow(id: string): CheckRow | undefined {
     return this.#get(
-      `SELECT c.id, c.turn_id AS turnId, c.agent_id AS agentId, c.config_version AS configVersion, c.source_thread_id AS sourceId, c.status, c.model, c.point,
+      `SELECT c.id, c.turn_id AS turnId, c.agent_id AS agentId, c.config_version AS configVersion, c.source_thread_id AS sourceId, c.status, c.model, c.point, c.experiences,
        t.thread_id AS threadId, t.question_id AS questionId, t.status AS turnStatus, t.excluded
        FROM checks c JOIN turns t ON t.id = c.turn_id WHERE c.id = ?`, id,
     )
   }
 
-  /** 依据的讨论还在，且没有设为不外传。 */
-  #sourceHolds(check: CheckRow | undefined): boolean {
-    return check !== undefined && check.sourceId !== null && this.thread(check.sourceId).sealed === 0
+  /** 依据的讨论还在、没有设为不外传，用到的经验也没有改动。 */
+  #checkHolds(check: CheckRow): boolean {
+    return check.sourceId !== null && this.thread(check.sourceId).sealed === 0 &&
+      (JSON.parse(check.experiences) as StoredRef[]).every((ref) => this.#experienceHolds(ref, check.agentId))
+  }
+
+  /** 作废依据已经改动的判断和举手，不留下内容，返回受影响的轮次。sourceId 指定时，依据那个讨论的全部作废。 */
+  #dropOutdatedChecks(sourceId?: string): string[] {
+    const open = this.#all<{ id: string }>(
+      `SELECT c.id FROM checks c JOIN turns t ON t.id = c.turn_id WHERE t.status = 'active' AND c.status IN ('queued', 'running', 'raised')`,
+    ).map(({ id }) => this.#checkRow(id)!).filter((check) => check.sourceId === (sourceId ?? null) || !this.#checkHolds(check))
+    for (const { id } of open) this.#run(`UPDATE checks SET status = 'stale', point = '', finished_at = ? WHERE id = ?`, Date.now(), id)
+    return [...new Set(open.map((check) => check.turnId))]
   }
 
   queuedChecks(): string[] {
@@ -917,20 +928,20 @@ export class Store {
 
   isChecking(id: string): boolean {
     const check = this.#checkRow(id)
-    return check?.status === 'running' && check.turnStatus === 'active' && this.#sourceHolds(check)
+    return check?.status === 'running' && check.turnStatus === 'active' && this.#checkHolds(check)
   }
 
   claimCheck(id: string): { model: string; call: Call } | undefined {
     return this.#tx(() => {
       const check = this.#checkRow(id)
       if (check?.status !== 'queued') return undefined
-      if (check.turnStatus !== 'active' || !this.#sourceHolds(check)) {
+      if (check.turnStatus !== 'active' || !this.#checkHolds(check)) {
         this.#run(`UPDATE checks SET status = 'stale' WHERE id = ?`, id)
         this.#resume(check.turnId)
         return undefined
       }
-      const { refs: _, ...request } = this.#checkRequest(check)
-      this.#run(`UPDATE checks SET status = 'running', started_at = ? WHERE id = ?`, Date.now(), id)
+      const { refs, ...request } = this.#checkRequest(check)
+      this.#run(`UPDATE checks SET status = 'running', started_at = ?, experiences = ? WHERE id = ?`, Date.now(), JSON.stringify(refs), id)
       return { model: check.model, call: { kind: 'check', request } }
     })
   }
@@ -943,7 +954,7 @@ export class Store {
       this.#recordUsage('checks', id, result.usage)
       if (check.status !== 'running') return
       const raise = 'error' in result ? undefined : acceptRaise(parseJson(result.text))
-      const status = check.turnStatus !== 'active' || !this.#sourceHolds(check) ? 'stale' : raise === undefined ? 'failed' : raise.raise ? 'raised' : 'quiet'
+      const status = check.turnStatus !== 'active' || !this.#checkHolds(check) ? 'stale' : raise === undefined ? 'failed' : raise.raise ? 'raised' : 'quiet'
       this.#run(
         'UPDATE checks SET status = ?, point = ?, weight = ?, error = ?, finished_at = ? WHERE id = ?',
         status, status === 'raised' ? raise!.point : '', raise?.weight ?? 0, 'error' in result ? result.error : raise === undefined ? 'malformed' : null, Date.now(), id,
@@ -1314,7 +1325,7 @@ export class Store {
     const chosen = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === agent.id
     this.#enqueue(turnId, 'reply', agent, {
       note: chosen && checkId === undefined ? last.action.text : '', checkId,
-      refs: checkId === undefined ? this.#carry(turnId, turn.threadId, agent.id) : this.#checkRequest(this.#checkRow(checkId)!).refs,
+      refs: checkId === undefined ? this.#carry(turnId, turn.threadId, agent.id) : JSON.parse(this.#checkRow(checkId)!.experiences) as StoredRef[],
     })
   }
 
@@ -1372,7 +1383,7 @@ export class Store {
       this.#isMember(run.threadId, run.agentId) &&
       this.agent(run.agentId).configVersion === run.configVersion
     const reason = !current ? 'outdated' : !this.#experiencesHold(run) ? 'experience_changed'
-      : run.checkId !== null && !this.#sourceHolds(this.#checkRow(run.checkId)) ? 'source_changed' : undefined
+      : run.checkId !== null && this.#checkRow(run.checkId)!.status !== 'raised' ? 'source_changed' : undefined
     if (!reason) return false
     this.#forget(run.id)
     this.#run(`UPDATE runs SET status = 'stale', error = ?, finished_at = ? WHERE id = ?`, reason, Date.now(), run.id)
@@ -1391,11 +1402,16 @@ export class Store {
     return now !== undefined && now.version === ref.version && isAvailable({ ...now, replacedBy: null }, agentId)
   }
 
-  /** 经验改动后立即结束引用它的在途请求，不必等模型返回。是否能发布仍以 publish 的核对为准。 */
-  #dropOutdatedRuns(): void {
+  /**
+   * 经验、要点或依据的讨论改动后，立即结束引用它的在途请求，不必等模型返回。是否能发布仍以 publish 的核对为准。
+   * 只是有人举手作废时，讨论照常往下走。
+   */
+  #dropOutdatedRuns(sourceId?: string): void {
+    const waiting = this.#dropOutdatedChecks(sourceId)
     for (const { id } of this.#all<{ id: string }>(`SELECT id FROM runs WHERE status IN ('queued', 'running')`)) {
       this.#dropIfOutdated(this.#runRow(id)!)
     }
+    for (const turnId of waiting) this.#resume(turnId)
   }
 
   #latestTurn(threadId: string): Turn | undefined {

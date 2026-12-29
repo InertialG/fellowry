@@ -942,3 +942,46 @@ test('久睡的成员醒来只看要点和最近几条；没记成要点的内�
   send(a, '甲来说')
   assert.equal(provider.calls.at(-1)!.request.catchup, null)
 })
+
+/** 甲已举手，乙还在说。 */
+async function raisedWhileOtherSpeaks() {
+  const turn = await twoThreads()
+  await decide(pick('m2'))
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  return { turn, finish: async () => { await provider.calls.at(-1)!.resolve('乙说完了'); await decide(over) } }
+}
+const revoked: [string, () => void][] = [
+  ['删除依据的讨论', () => store.deleteThread(b.id, [])],
+  ['依据的讨论设为不外传', () => { store.setSealed(b.id, true) }],
+  ['删除依据讨论里的要点', () => store.deleteNote(store.threadDetail(b.id).notes[0]!.id)],
+  ['删除用到的经验', () => { const [item] = store.listExperiences(); store.deleteExperience(item!.id, item!.version) }],
+  ['停用用到的经验', () => { const [item] = store.listExperiences(); store.updateExperience(item!.id, { expectedVersion: item!.version, enabled: false }) }],
+]
+for (const [name, change] of revoked) {
+  test(`${name}后，已经举手或正在判断的都作废，别人的发言不受影响`, async () => {
+    share('甲的经验', jia.id)
+    store.addNote(b.id, '旧设备的要点')
+    const { turn, finish } = await raisedWhileOtherSpeaks()
+    change()
+    engine.sync()
+    assert.equal(stored(RAISE.point), false)
+    await finish()
+    assert.equal(status(turn), 'done')
+    assert.deepEqual(texts(a).at(-1), '乙说完了')
+    assert.equal(provider.all.some((item) => item.call.kind === 'speak'), false)
+  })
+}
+
+test('会控已说结束、只等成员判断时，用到的经验被删，讨论正常收尾', async () => {
+  const item = share('甲的经验', jia.id)
+  const turn = await twoThreads()
+  await decide(pick('m2'))
+  await provider.calls.at(-1)!.resolve('乙说完了')
+  await decide(over)
+  assert.equal(status(turn), 'active')
+  store.deleteExperience(item.id, item.version)
+  engine.sync()
+  assert.equal(status(turn), 'done')
+  await checks()[0]!.resolve(JSON.stringify(RAISE))
+  assert.equal(stored(RAISE.point), false)
+})

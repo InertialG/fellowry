@@ -173,6 +173,7 @@ CREATE TABLE checks (
   model TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'raised', 'quiet', 'failed', 'stale')),
   point TEXT NOT NULL DEFAULT '',
+  experiences TEXT NOT NULL DEFAULT '[]',                             -- 判断时用到的经验，只存 id、版本和范围
   weight REAL NOT NULL DEFAULT 0,
   error TEXT,
   input_tokens INTEGER,
