@@ -44,7 +44,7 @@ test('判断自相矛盾时当作不开口，保留 TA 的看法；格式不对�
   const read = (extra: object, known = memory) => acceptJudgement({ ...raw, ...extra }, known)
   assert.deepEqual(read({}), { thought: '不妥', fact: raw.fact, source: '迁移', hold: '', speak: true, point: '先别推', weight: 10 })
   // 自相矛盾、该填的没填、经历里找不到依据，都不开口，想法照留。
-  for (const [extra, hold] of [[{ said: true }, '已经有人说过'], [{ avoided: true }, '已经避开了'], [{ breaks: '' }, '没有要紧的事'], [{ point: ' ' }, '没有要紧的事'], [{ fact: '合同要总监签字才能付款' }, '记不清依据']] as const) {
+  for (const [extra, hold] of [[{ said: true }, '已经有人说过'], [{ avoided: true }, '已经避开了'], [{ breaks: '' }, '没有要紧的事'], [{ point: ' ' }, '没有要紧的事'], [{ weight: 6 }, '不算要紧'], [{ fact: '合同要总监签字才能付款' }, '记不清依据']] as const) {
     assert.deepEqual([read(extra)!.speak, read(extra)!.hold, read(extra)!.thought], [false, hold, '不妥'])
   }
   assert.equal(read({}, [])!.speak, false)

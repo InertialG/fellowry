@@ -34,6 +34,8 @@ export type Ask =
 export const ABSORB = 800
 /** 同时在两处开口时，后并回的那段加上这句，免得以后以为当时已经知道前面那段。 */
 export const PARALLEL = '（系统注：这一段和前面紧挨着的几段同时发生，当时还不知道它们的内容。）\n'
+/** weight 低于这个数的不必打断大家。真实模型上，知情的人该说时都在 7 以上，不知情的人多半在 6 以下。 */
+export const WORTH = 7
 /** 用户请 TA 多想几种时，每一支的方向。 */
 export const ANGLES = [
   { name: '第一反应', why: '按你最自然的想法来说。' },
@@ -60,7 +62,7 @@ export function identity({ name, intro, instructions }: Persona): string {
 avoided 表示 now 已经避开了这条 fact，照 now 做不会出错。said 表示这条 fact 在这个讨论里已经出现过，不管是谁说的。weight 是 1 到 10，不说会造成的损失越大越高。
 fact 和 breaks 都有内容，avoided 和 said 都是 false，speak 就是 true，否则是 false。下面这些都不算 breaks：用户已经处理好了；提醒对方再确认一下、注意一下、补个流程；只是话题相近，或者以后也许会碰到；从你的职责出发的一般建议；你只是记得一件别的事。
 
-〔发言〕轮到你开口。直接写要发到讨论里的话，像同事聊天那样：先给结论，篇幅与问题相称，只有确实需要时才用标题、列表或表格。不署名，不客套，不重复别人说过的，不解释为什么轮到你。用到别的讨论里的事时说明是在哪里知道的。你不能联网或使用工具，没有依据就说明，不要编造。如果你要说的别人刚刚已经说了，只回复 ${SILENT}
+〔发言〕轮到你开口。直接写要发到讨论里的话，不要复述这一行的内容，像同事聊天那样：先给结论，篇幅与问题相称，只有确实需要时才用标题、列表或表格。不署名，不客套，不重复别人说过的，不解释为什么轮到你。用到别的讨论里的事时说明是在哪里知道的。你不能联网或使用工具，没有依据就说明，不要编造。如果你要说的别人刚刚已经说了，只回复 ${SILENT}
 
 〔整理〕把你到现在为止的记忆整理成一份笔记，之后用它代替原文。按讨论分段，写下事实、决定、用户的要求和偏好、你答应过的事，保留数字、日期和名称。已经被推翻的只留最新的。省略寒暄和过程。每个讨论最多 6 条，每条不超过 60 字，合计不超过 2500 字；内容太多时，留下以后最可能用到的。`
 }
@@ -155,5 +157,6 @@ export function acceptJudgement(raw: unknown, memory: readonly Segment[]): Judge
   if (avoided === true) return quiet('已经避开了')
   if (text(breaks, 200) === '' || text(point, 200) === '') return quiet('没有要紧的事')
   if (!grounded(base.fact, memory)) return quiet('记不清依据')
-  return { ...base, hold: '', speak: true, point: text(point, 200), weight: typeof weight === 'number' ? Math.min(Math.max(weight, 0), 10) : 5 }
+  if (typeof weight !== 'number' || weight < WORTH) return quiet('不算要紧')
+  return { ...base, hold: '', speak: true, point: text(point, 200), weight: Math.min(weight, 10) }
 }

@@ -64,7 +64,7 @@ test('在一个讨论里知道的事，在另一个讨论里会带着；没点�
   answer = (call) => (call.kind === 'judge' && nameOf(call) === '乙' && chatOf(call).some((item) => item.content.includes('丢数据')) ? raise('会丢数据', { source: '迁移' }) : undefined)
   await say(release, '周五推送给所有人')
   assert.deepEqual(said(release), ['用户：周五推送给所有人', '甲：甲的回答', '乙：乙的回答'])
-  assert.match(lastOf(calls.findLast((call) => call.kind === 'speak')!), /甲：甲的回答[\s\S]*〔发言〕你刚才想说：“会丢数据”/)
+  assert.match(lastOf(calls.findLast((call) => call.kind === 'speak')!), /甲：甲的回答[\s\S]*〔发言〕说出你自己想到的这件事：会丢数据/)
   const [judge, speak] = forks(release, '乙')
   assert.deepEqual([judge!.status, speak!.status, store.room(speak!.sourceRoomId!).title], ['raised', 'merged', '迁移'])
   // 会控看不到成员在别处知道的事。
@@ -127,7 +127,7 @@ test('用户插话时，说到一半的先留下，排在新的话前面；迟�
 test('会控说停时，举手的仍能说；同一句话最多三次发言，每人只判断一次', async () => {
   await teach('甲', '乙', '丙', '丁')
   const room = open('讨论', '甲', '乙', '丙', '丁')
-  answer = (call) => (call.kind === 'judge' ? raise('我有话说', { weight: nameOf(call) === '丁' ? 9 : 5 }) : undefined)
+  answer = (call) => (call.kind === 'judge' ? raise('我有话说', { weight: nameOf(call) === '丁' ? 9 : 7 }) : undefined)
   await say(room, '问题')
   assert.deepEqual(store.posts(room.id).map((item) => item.author), [null, '甲', '丁', '乙'])
   assert.equal(calls.filter((call) => call.kind === 'judge').length, 4)

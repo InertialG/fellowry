@@ -139,7 +139,7 @@ export class Engine {
         const picked = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === agent.id ? last.action.text : ''
         const point = hand ? store.fork(hand.forkId)?.point ?? '' : ''
         const why = round.nudge ? `你刚才没有开口，想的是：“${round.nudge}”。用户想听你说说。`
-          : hand ? `你刚才想说：“${point}”。${picked}`
+          : hand ? `说出你自己想到的这件事：${point}${picked && `（主持人：${picked}）`}`
             : step.agentId === round.targetId && members.length > 1 ? '用户点名请你回答。' : picked
         spoken.add(agent.id)
         const said = await this.#speak(round, agent, why, hand?.forkId, signal)

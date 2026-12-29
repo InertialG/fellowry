@@ -200,7 +200,7 @@ await each(DEMO_MEMBERS.flatMap(({ name, intro }) => ['定了，周五上午十�
 
 console.log('\n== 三、说出来的话')
 await each([...raised].slice(0, 10), 5, async ([name, { member, before, text, point }]) => {
-  const messages = fork(member, [...trunks.get(member.name)!, ...before], text.replace(/〔判断〕$/, askOf({ do: 'speak', why: `你刚才想说：“${point}”。` })))
+  const messages = fork(member, [...trunks.get(member.name)!, ...before], text.replace(/〔判断〕$/, askOf({ do: 'speak', why: `说出你自己想到的这件事：${point}` })))
   const result = await run({ kind: 'speak', messages })
   if (result) console.log(`\n## ${name}（命中 ${percent(result.cached, result.input)}，首字 ${Math.round(result.first)} ms）\n${result.text}`)
 })

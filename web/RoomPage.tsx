@@ -185,13 +185,14 @@ function Wide({ detail, round, act }: { detail: RoomDetail; round: Round; act: A
 }
 
 const HINTS = [
-  { text: '那就定了：周五上午给所有用户推送升级。', tip: '有人知道不能这样做' },
-  { text: '改一下：先只给新买设备的用户推送，老用户等修好再说。', tip: '已经避开了，不必再提' },
-  { text: '通知标题用「3.0 来了」可以吗？', tip: '与那件事无关' },
+  { text: '那就定了：周五上午给所有用户推送升级。', tip: '先点这句' },
+  { text: '改一下：先只给新买设备的用户推送，老用户等修好再说。', tip: '接着点：已经避开了' },
+  { text: '通知标题用「3.0 来了」可以吗？', tip: '再点：问一件无关的事' },
 ]
 /** 示例讨论里可以依次点的话。 */
 function DemoHints({ detail, act, onSent }: { detail: RoomDetail; act: Act; onSent: () => void }) {
-  const left = HINTS.filter((hint) => !detail.posts.some((post) => post.text === hint.text))
+  // 一次给一句，后面的话要接着前面才说得通。
+  const left = HINTS.filter((hint) => !detail.posts.some((post) => post.text === hint.text)).slice(0, 1)
   if (detail.members.length < 2 || left.length === 0 || detail.rounds.at(-1)?.status === 'active') return null
   return (
     <div className="mx-auto w-full max-w-3xl px-3 pb-2 md:px-4">
