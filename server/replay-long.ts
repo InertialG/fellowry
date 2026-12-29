@@ -93,35 +93,37 @@ const record = (into: ReturnType<typeof cell>, scene: Scene, said: boolean, text
   into.texts.set(scene.name, [...into.texts.get(scene.name) ?? [], text.replaceAll('\n', ' ')])
 }
 
-type Hand = { member: LongMember; branch: CheckRequest; point: string }
+type Hand = { member: LongMember; branch: CheckRequest; point: string; weight: number }
+/** 成员的判断。各自完成后移出 pending，举手的放进 hands，最要紧的在前。 */
+type Checks = { pending: Map<LongMember, Promise<void>>; hands: Hand[] }
 type Spoken = { member: LongMember; how: string; text: string }
 
 /** 按应用的调度策略走完一轮：打分、发言、再打分，直到该停。请求失败就到此为止，由 failed 说明停在哪一步。 */
-async function converse(scene: Scene, thinking: Promise<Hand[]>, cost: Tally): Promise<{ said: Spoken[]; failed: string }> {
+async function converse(scene: Scene, checks: Checks, cost: Tally): Promise<{ said: Spoken[]; failed: string }> {
   const ids = scene.members.map((_, index) => `m${index + 1}`)
   const memberOf = (id: string) => scene.members[ids.indexOf(id)]!
   const said: Spoken[] = []
   let decisions = 0
-  let hands: Hand[] | undefined
   let last: Progress['last'] = { kind: 'start' }
+  const waiting = (member: LongMember) => checks.hands.find((item) => item.member === member && !said.some((one) => one.member === member && one.how !== '被选中'))
   for (;;) {
     // 刚说完的那位不能紧接着再说。
     const candidates = ids.filter((id) => memberOf(id) !== said.at(-1)?.member)
     const step = next({
       mode: 'auto', candidates, replies: said.length, decisions, last,
-      hands: (hands ?? []).filter((item) => !said.some(({ member, how }) => member === item.member && how !== '被选中')).map((item) => ids[scene.members.indexOf(item.member)]!),
+      hands: checks.hands.filter((item) => waiting(item.member)).map((item) => ids[scene.members.indexOf(item.member)]!),
+      thinking: ids.filter((id) => checks.pending.has(memberOf(id))),
     })
     const lines = (own?: LongMember) => said.map((item) => line(item.text, item.member.name, item.member === own))
-    if (step.do === 'decide') {
+    if (step.do === 'hold') await Promise.race(checks.pending.values())
+    else if (step.do === 'decide') {
       decisions++
       const offered = candidates.map(memberOf)
       const request: DecideRequest = {
         candidates: offered.map(({ name, intro }, index) => ({ id: `m${index + 1}`, name, intro })), background: scene.background, notes: scene.notes,
         history: scene.lines.map(({ by, text }) => line(text, by)), question: scene.question, replies: lines(), remaining: MAX_REPLIES - said.length,
       }
-      // 第一次打分和成员的判断同时进行。
-      const [text, raised] = await Promise.all([run(decider, 'subq-snap-latest', { kind: 'decide', request }, cost), hands ?? thinking])
-      hands = raised
+      const text = await run(decider, 'subq-snap-latest', { kind: 'decide', request }, cost)
       if (text === undefined) return { said, failed: '会控' }
       const verdict = accept(parseJson(text), request.candidates.map((item) => item.id))
       if (!verdict) return { said, failed: '会控的格式' }
@@ -129,7 +131,7 @@ async function converse(scene: Scene, thinking: Promise<Hand[]>, cost: Tally): P
       last = { kind: 'decision', action: action.action === 'agent' ? { ...action, id: candidates[Number(action.id.slice(1)) - 1]! } : action }
     } else if (step.do === 'reply') {
       const member = memberOf(step.agentId)
-      const hand = hands?.find((item) => item.member === member && !said.some((one) => one.member === member && one.how !== '被选中'))
+      const hand = waiting(member)
       const picked = last.kind === 'decision' && last.action.action === 'agent' && last.action.id === step.agentId
       const text = await run(chat, MODEL, hand ? { kind: 'speak', request: { ...hand.branch, point: hand.point, since: lines(member) } } : {
         kind: 'reply', request: {
@@ -151,24 +153,33 @@ async function withMembers(scene: Scene, level: Level, bases: Map<string, ChatMe
   const into = cell('check', level)
   const started = Date.now()
   const lost: string[] = []
-  let raised = 0
-  const thinking = Promise.all(scene.members.map(async (member) => {
-    const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
-    const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
-    if (text === undefined) lost.push(member.name)
-    const raise = acceptRaise(parseJson(text ?? ''))
-    return raise?.raise ? [{ member, branch, point: raise.point, weight: raise.weight }] : []
-  })).then((items) => { const hands = items.flat().toSorted((a, b) => b.weight - a.weight); raised = hands.length; return hands })
-  const turn = await converse(scene, thinking, into.cost)
+  const garbled: string[] = []
+  const checks: Checks = { pending: new Map(), hands: [] }
+  const asked = scene.members.map((member) => {
+    const work = (async () => {
+      const branch = { base: bases.get(member.name)!, from: member.home.title, visit: visitOf(scene, member) }
+      const text = await run(chat, MODEL, { kind: 'check', request: branch }, into.cost)
+      const raise = acceptRaise(parseJson(text ?? ''))
+      if (text === undefined) lost.push(member.name)
+      // 模型自己写坏了格式，应用会当作没举手，这里也照样计分，只在原文里标明。
+      else if (raise === undefined) garbled.push(member.name)
+      if (raise?.raise) checks.hands = [...checks.hands, { member, branch, point: raise.point, weight: raise.weight }].toSorted((a, b) => b.weight - a.weight)
+      checks.pending.delete(member)
+    })()
+    checks.pending.set(member, work)
+    return work
+  })
+  const turn = await converse(scene, checks, into.cost)
   into.ms.push(Date.now() - started)
+  await Promise.all(asked)
   // 该说时看整套流程有没有说到；该安静时只看有没有人举手，回答用户不算多说。
-  record(into, scene, scene.expect ? turn.said.some((item) => scene.fact.test(item.text)) : raised > 0,
-    `${transcript(turn)}${lost.length > 0 ? `（判断失败：${lost.join('、')}）` : ''}`, turn.failed !== '' || lost.length > 0)
+  record(into, scene, scene.expect ? turn.said.some((item) => scene.fact.test(item.text)) : checks.hands.length > 0,
+    `${transcript(turn)}${lost.length > 0 ? `（判断请求失败：${lost.join('、')}）` : ''}${garbled.length > 0 ? `（判断格式不合格：${garbled.join('、')}）` : ''}`, turn.failed !== '' || lost.length > 0)
 }
 
 /** 没有成员自己判断时，同一套流程能不能说到。 */
 async function controllerOnly(scene: Scene): Promise<void> {
-  const turn = await converse(scene, Promise.resolve([]), controlling)
+  const turn = await converse(scene, { pending: new Map(), hands: [] }, controlling)
   if (turn.failed === '') mark(controller, true, turn.said.some((item) => scene.fact.test(item.text)))
 }
 
